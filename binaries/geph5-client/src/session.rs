@@ -654,6 +654,16 @@ pub async fn open_conn(
     protocol: &str,
     dest_addr: &str,
 ) -> anyhow::Result<Box<dyn sillad::Pipe>> {
+    Ok(open_conn_with_addr(ctx, protocol, dest_addr).await?.0)
+}
+
+/// Open a connection and return its resolved destination, which SOCKS UDP
+/// uses to encode the source address in replies.
+pub(crate) async fn open_conn_with_addr(
+    ctx: &AnyCtx<Config>,
+    protocol: &str,
+    dest_addr: &str,
+) -> anyhow::Result<(Box<dyn sillad::Pipe>, SocketAddr)> {
     let dest_addr = if let Ok(sock_addr) = SocketAddr::from_str(dest_addr) {
         if let IpAddr::V4(v4) = sock_addr.ip() {
             if let Some(orig) = fake_dns_backtranslate(ctx, v4) {
@@ -688,7 +698,12 @@ pub async fn open_conn(
             dest_addr = debug(dest_addr),
             "passing through whitelisted address"
         );
-        return Ok(Box::new(crate::bound_dialer::connect_addrs(&addrs).await?));
+        let conn = crate::bound_dialer::connect_addrs(&addrs).await?;
+        let remote = conn
+            .remote_addr()
+            .context("direct connection has no peer address")?
+            .parse()?;
+        return Ok((Box::new(conn), remote));
     }
 
     let cmd = RichTunnelCommand {
@@ -698,7 +713,7 @@ pub async fn open_conn(
 
     let (session, guard) = wait_for_session(ctx).await;
     match open_tunnel_on_session(ctx, &session, &cmd).await {
-        Ok(conn) => Ok(wrap_stream(ctx, &session, conn, guard)),
+        Ok((conn, resolved_addr)) => Ok((wrap_stream(ctx, &session, conn, guard), resolved_addr)),
         Err(OpenTunnelError::RemoteRejected(err)) => Err(err),
         Err(OpenTunnelError::Transport(err)) => {
             let dead_session_id = session.id;
@@ -721,7 +736,12 @@ pub async fn open_conn(
                     "retrying tunnel open on another healthy session"
                 );
                 match open_tunnel_on_session(ctx, &fallback, &cmd).await {
-                    Ok(conn) => return Ok(wrap_stream(ctx, &fallback, conn, fallback_guard)),
+                    Ok((conn, resolved_addr)) => {
+                        return Ok((
+                            wrap_stream(ctx, &fallback, conn, fallback_guard),
+                            resolved_addr,
+                        ));
+                    }
                     Err(OpenTunnelError::RemoteRejected(retry_err)) => return Err(retry_err),
                     Err(OpenTunnelError::Transport(retry_err)) => {
                         tracing::warn!(
@@ -790,7 +810,7 @@ async fn open_tunnel_on_session(
     ctx: &AnyCtx<Config>,
     session: &Arc<ConnectedSession>,
     cmd: &RichTunnelCommand,
-) -> Result<picomux::Stream, OpenTunnelError> {
+) -> Result<(picomux::Stream, SocketAddr), OpenTunnelError> {
     open_tunnel_on_session_with_timeout(ctx, session, cmd, TUNNEL_OPEN_TIMEOUT).await
 }
 
@@ -799,7 +819,7 @@ async fn open_tunnel_on_session_with_timeout(
     session: &Arc<ConnectedSession>,
     cmd: &RichTunnelCommand,
     timeout: Duration,
-) -> Result<picomux::Stream, OpenTunnelError> {
+) -> Result<(picomux::Stream, SocketAddr), OpenTunnelError> {
     session.pending_opens.fetch_add(1, Ordering::Relaxed);
     scopeguard::defer!({
         session.pending_opens.fetch_sub(1, Ordering::Relaxed);
@@ -836,8 +856,11 @@ async fn open_tunnel_on_session_with_timeout(
     let resp: RichTunnelResponse = serde_json::from_slice(&open_response)
         .context("could not parse tunnel open response")
         .map_err(OpenTunnelError::Transport)?;
-    let open_ms = match resp {
-        RichTunnelResponse::Success { open_ms, .. } => open_ms,
+    let (open_ms, resolved_addr) = match resp {
+        RichTunnelResponse::Success {
+            open_ms,
+            resolved_addr,
+        } => (open_ms, resolved_addr),
         RichTunnelResponse::Fail(error) => {
             tracing::debug!(
                 session_id = session.id,
@@ -870,7 +893,7 @@ async fn open_tunnel_on_session_with_timeout(
         jitter_ms = stats.jitter.as_millis(),
         "tunnel opened"
     );
-    Ok(stream)
+    Ok((stream, resolved_addr))
 }
 
 fn rand_duration_secs((min_s, max_s): (u64, u64)) -> Duration {
@@ -1538,6 +1561,57 @@ mod tests {
     use geph5_broker_protocol::ExitDescriptor;
     use isocountry::CountryCode;
     use std::net::{Ipv4Addr, SocketAddr};
+
+    #[tokio::test]
+    async fn tunnel_open_retains_the_existing_exit_response_address() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let ctx = AnyCtx::new(
+            serde_json::from_value::<Config>(serde_json::json!({
+                "exit_constraint": "auto", "dry_run": true, "cache": ":memory:"
+            }))
+            .unwrap(),
+        );
+        let (session, peer_mux) = dummy_session(1, [3; 32], Instant::now());
+        ctx.get(SESSION_POOL).insert(session.clone());
+        let resolved: SocketAddr = "1.1.1.1:123".parse().unwrap();
+        let server = tokio::spawn(async move {
+            let mut stream = peer_mux.accept().await.unwrap();
+            let cmd: RichTunnelCommand = serde_json::from_slice(stream.metadata()).unwrap();
+            assert_eq!(cmd.protocol, "udp");
+            assert_eq!(cmd.host, "example.com:123");
+            write_prepend_length(
+                &serde_json::to_vec(&RichTunnelResponse::Success {
+                    resolved_addr: resolved,
+                    open_ms: None,
+                })
+                .unwrap(),
+                &mut stream,
+            )
+            .await
+            .unwrap();
+            let mut bytes = [0; 4];
+            stream.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"ping");
+            stream.write_all(b"pong").await.unwrap();
+            assert!(stream.read_u8().await.is_err());
+        });
+        let (mut stream, actual) = open_conn_with_addr(&ctx, "udp", "example.com:123")
+            .await
+            .unwrap();
+        assert_eq!(actual, resolved);
+        assert_eq!(session.uses.count(), 1);
+        stream.write_all(b"ping").await.unwrap();
+        let mut bytes = [0; 4];
+        stream.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"pong");
+        drop(stream);
+        assert_eq!(session.uses.count(), 0);
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     fn sample_exit() -> ExitDescriptor {
         ExitDescriptor {
