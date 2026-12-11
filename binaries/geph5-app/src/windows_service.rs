@@ -10,8 +10,9 @@ use windows_service::{
     define_windows_service,
     service::{
         ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
-        ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod,
-        ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
+        ServiceDependency, ServiceErrorControl, ServiceExitCode, ServiceFailureActions,
+        ServiceFailureResetPeriod, ServiceInfo, ServiceStartType, ServiceState, ServiceStatus,
+        ServiceType,
     },
     service_control_handler::{self, ServiceControlHandlerResult, ServiceStatusHandle},
     service_dispatcher,
@@ -135,7 +136,8 @@ fn service_info(executable: &Path) -> ServiceInfo {
         error_control: ServiceErrorControl::Normal,
         executable_path: executable.to_path_buf(),
         launch_arguments: vec![OsString::from("__manager-service")],
-        dependencies: vec![],
+        // Ensure Windows Base Filtering Engine (WFP) is up before we start.
+        dependencies: vec![ServiceDependency::Service(OsString::from("BFE"))],
         account_name: None,
         account_password: None,
     }

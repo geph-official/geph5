@@ -9,6 +9,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use futures_concurrency::future::Race as _;
 use geph5_broker_protocol::{Credential, UserInfo};
 use geph5_misc_rpc::{
     client_control::{ConnInfo, ControlClient},
@@ -282,6 +283,11 @@ async fn apply_proxy(session: Option<SessionContext>, connected: bool) -> Result
 
 async fn reconcile_system_proxy(inner: &mut Inner) -> Result<(), String> {
     let want_proxy = inner.settings.system_proxy_active();
+    // Skip redundant off-thread proxy clears when we never enabled a system
+    // proxy (e.g. server switches and network reconciles in VPN mode).
+    if !want_proxy && !inner.proxy_active {
+        return Ok(());
+    }
     let session = if want_proxy {
         inner.desktop_session.clone()
     } else {
@@ -290,8 +296,6 @@ async fn reconcile_system_proxy(inner: &mut Inner) -> Result<(), String> {
             .clone()
             .or_else(|| inner.desktop_session.clone())
     };
-    // Reapply unconditionally: this is desired-state reconciliation and repairs
-    // external edits without maintaining a parallel settings diff.
     apply_proxy(session.clone(), want_proxy).await?;
     inner.proxy_active = want_proxy;
     inner.proxy_session = want_proxy.then_some(session).flatten();
@@ -610,10 +614,9 @@ where
     let manager = ManagerImpl::start()?;
     let teardown_lock = std::sync::Arc::new(Mutex::new(()));
 
-    // One monitor loop for all platforms. Native event/poll cadence and probe
-    // details stay in vpn.rs; potentially blocking route inspection runs while
-    // the manager mutex is not held.
-    {
+    // Owned cancel-on-drop background monitors: automatically aborted as soon as
+    // `run_manager` exits the main `.race()` below.
+    let _net_monitor = {
         let inner = manager.inner.clone();
         geph5_rt::spawn(async move {
             loop {
@@ -636,24 +639,17 @@ where
                 {
                     continue;
                 }
-                match checked.action {
-                    vpn::NetworkAction::Healthy => {}
-                    vpn::NetworkAction::Reconcile => {
-                        tracing::warn!("VPN network state changed; reconciling complete state");
-                        if let Err(error) = ManagerImpl::reconcile_tunnel(&mut inner).await {
-                            tracing::warn!(%error, "VPN network reconciliation failed");
-                        }
+                if checked.action == vpn::NetworkAction::Reconcile {
+                    tracing::warn!("VPN network state changed; reconciling complete state");
+                    if let Err(error) = ManagerImpl::reconcile_tunnel(&mut inner).await {
+                        tracing::warn!(%error, "VPN network reconciliation failed");
                     }
                 }
             }
         })
-        .detach();
-    }
+    };
 
-    // Child exits are another form of external-state drift. Recover them through
-    // the same serialized, full-state reconciler used by settings and network
-    // changes, rather than maintaining a separate restart path.
-    {
+    let _child_monitor = {
         let manager = manager.clone();
         geph5_rt::spawn(async move {
             loop {
@@ -708,23 +704,22 @@ where
                 }
             }
         })
-        .detach();
-    }
+    };
 
     let inner = manager.inner.clone();
-    let serve = platform::serve_manager(manager, on_ready);
-    tokio::pin!(serve);
-    tokio::pin!(shutdown);
-    let result = tokio::select! {
-        _ = &mut shutdown => {
-            tracing::warn!("manager shutdown requested; tearing down installed state");
-            Ok(())
-        }
-        result = &mut serve => {
-            tracing::warn!("manager control server exited; tearing down installed state");
-            result
-        }
+    let on_shutdown = async {
+        shutdown.await;
+        tracing::warn!("manager shutdown requested; tearing down installed state");
+        Ok(())
     };
+    let on_serve = async {
+        let result = platform::serve_manager(manager, on_ready).await;
+        tracing::warn!("manager control server exited; tearing down installed state");
+        result
+    };
+    let result = (on_shutdown, on_serve).race().await;
+    drop(_net_monitor);
+    drop(_child_monitor);
     shutdown_teardown(&inner, &teardown_lock).await;
     result
 }

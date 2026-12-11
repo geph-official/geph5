@@ -1,6 +1,6 @@
-//! Uniform VPN controller and the only VPN platform-selection point.
+//! Uniform VPN controller and the single VPN platform-selection point.
 
-use anyhow::Context as _;
+use std::net::IpAddr;
 
 use crate::platform::{ChildTransport, PacketMode};
 
@@ -39,7 +39,7 @@ pub(crate) struct CheckedNetwork {
 }
 
 /// All live VPN state. Teardown is explicit; setup rollback is handled inside
-/// each backend with scope guards.
+/// each backend.
 pub(crate) struct Vpn {
     handle: Option<backend::VpnHandle>,
     generation: u64,
@@ -68,52 +68,10 @@ impl Vpn {
         allow_lan: bool,
         service_user: Option<(u32, u32)>,
     ) -> anyhow::Result<()> {
-        #[cfg(target_os = "linux")]
-        let _ = allow_lan;
         if let Some(handle) = self.handle.as_mut() {
-            #[cfg(target_os = "linux")]
-            {
-                let (uid, _) = service_user.context("Linux VPN requires a service user")?;
-                backend::reconcile(handle, uid)?;
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let (uid, _) = service_user.context("macOS VPN requires a service user")?;
-                // The macOS backend rediscovers the physical interface itself and
-                // falls back to the one captured at setup when the live default
-                // route is momentarily unusable (down, or transiently owned by the
-                // engine's own utun during bring-up), so a reconcile never fails
-                // just because the default route is in flux.
-                backend::reconcile(handle, uid, allow_lan)?;
-            }
-            #[cfg(target_os = "windows")]
-            {
-                let _ = service_user;
-                let physical =
-                    backend::physical_iface().context("discovering physical interface")?;
-                backend::reconcile(handle, physical, allow_lan)?;
-            }
+            backend::reconcile(handle, allow_lan, service_user)?;
         } else {
-            #[cfg(target_os = "linux")]
-            let handle = {
-                let (uid, _) = service_user.context("Linux VPN requires a service user")?;
-                backend::setup(uid)?
-            };
-            #[cfg(target_os = "macos")]
-            let handle = {
-                let (uid, _) = service_user.context("macOS VPN requires a service user")?;
-                let physical =
-                    backend::physical_iface().context("discovering physical interface")?;
-                backend::setup(physical, uid, allow_lan)?
-            };
-            #[cfg(target_os = "windows")]
-            let handle = {
-                let _ = service_user;
-                let physical =
-                    backend::physical_iface().context("discovering physical interface")?;
-                backend::setup(physical, allow_lan)?
-            };
-            self.handle = Some(handle);
+            self.handle = Some(backend::setup(allow_lan, service_user)?);
         }
         self.generation = self.generation.wrapping_add(1);
         Ok(())
@@ -123,60 +81,25 @@ impl Vpn {
         if !want_vpn {
             return PacketMode::None;
         }
-        let Some(handle) = self.handle.as_ref() else {
-            return PacketMode::None;
-        };
-        #[cfg(target_os = "linux")]
-        {
-            PacketMode::Fd(handle.tun_fd())
-        }
-        #[cfg(target_os = "macos")]
-        {
-            PacketMode::Fd(handle.tun_fd())
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let _ = handle;
-            PacketMode::Stdio
-        }
+        self.handle
+            .as_ref()
+            .map_or(PacketMode::None, backend::VpnHandle::packet_mode)
     }
 
     pub(crate) fn bind_indices(&self, want_vpn: bool) -> Option<(u32, u32)> {
         if !want_vpn {
             return None;
         }
-        let handle = self.handle.as_ref()?;
-        #[cfg(target_os = "linux")]
-        {
-            let _ = handle;
-            None
-        }
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        {
-            Some(handle.bind_indices())
-        }
+        self.handle.as_ref()?.bind_indices()
     }
 
-    /// The physical NIC's own DNS resolvers, for the engine to resolve over the
-    /// physical interface (via `GEPH_PHYS_DNS`) instead of the tun sentinel. Empty
-    /// off-VPN, on Linux (engine bypasses the tun by uid; system DNS is physical),
-    /// or when they can't be determined.
-    pub(crate) fn phys_dns(&self, want_vpn: bool) -> Vec<std::net::IpAddr> {
+    pub(crate) fn phys_dns(&self, want_vpn: bool) -> Vec<IpAddr> {
         if !want_vpn {
             return Vec::new();
         }
-        let Some(handle) = self.handle.as_ref() else {
-            return Vec::new();
-        };
-        #[cfg(target_os = "linux")]
-        {
-            let _ = handle;
-            Vec::new()
-        }
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        {
-            handle.phys_dns()
-        }
+        self.handle
+            .as_ref()
+            .map_or_else(Vec::new, backend::VpnHandle::phys_dns)
     }
 
     pub(crate) fn attach_transport(
@@ -184,14 +107,13 @@ impl Vpn {
         want_vpn: bool,
         transport: ChildTransport,
     ) -> anyhow::Result<()> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let _ = want_vpn;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(not(target_os = "windows"))]
         {
+            let _ = want_vpn;
             match transport {
                 ChildTransport::None => Ok(()),
                 ChildTransport::Stdio { .. } => {
-                    anyhow::bail!("unexpected stdio transport for a fd-based VPN")
+                    anyhow::bail!("unexpected stdio transport for an fd-based VPN")
                 }
             }
         }
@@ -242,14 +164,6 @@ pub(crate) fn cleanup_stale() {
     backend::cleanup_stale();
 }
 
-/// Register for removal of a live Windows adapter before Task Scheduler
-/// hard-replaces the manager that created it.
-#[cfg(target_os = "windows")]
-pub(crate) fn prepare_adapter_removal()
--> anyhow::Result<Option<backend::AdapterRemovalNotification>> {
-    backend::AdapterRemovalNotification::prepare()
-}
-
 pub(crate) fn check_network(probe: NetworkProbe) -> CheckedNetwork {
     CheckedNetwork {
         generation: probe.generation,
@@ -258,31 +172,5 @@ pub(crate) fn check_network(probe: NetworkProbe) -> CheckedNetwork {
 }
 
 pub(crate) async fn wait_network_change() {
-    #[cfg(target_os = "linux")]
-    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-
-    #[cfg(target_os = "windows")]
-    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-
-    #[cfg(target_os = "macos")]
-    {
-        use std::sync::{Arc, OnceLock};
-        use tokio::sync::Notify;
-
-        static ROUTE_CHANGED: OnceLock<Arc<Notify>> = OnceLock::new();
-        let route_changed = ROUTE_CHANGED.get_or_init(|| {
-            let notify = Arc::new(Notify::new());
-            let thread_notify = notify.clone();
-            std::thread::spawn(move || {
-                backend::route_change_loop(|| thread_notify.notify_one());
-            });
-            notify
-        });
-        tokio::select! {
-            _ = route_changed.notified() => {
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            }
-            _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
-        }
-    }
+    backend::wait_network_change().await;
 }

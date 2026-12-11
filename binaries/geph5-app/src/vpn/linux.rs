@@ -26,11 +26,15 @@
 
 use std::{
     io::Write,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    net::IpAddr,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     process::{Command, Stdio},
+    time::Duration,
 };
 
 use anyhow::{Context, bail};
+
+use crate::platform::PacketMode;
 
 const TUN_IFACE: &str = "geph-tun";
 const TUN_V4: &str = "100.64.0.1/10";
@@ -60,14 +64,25 @@ pub(super) struct VpnHandle {
 }
 
 impl VpnHandle {
-    /// Raw tun fd, to be dup'd into the child.
-    pub(super) fn tun_fd(&self) -> RawFd {
-        self.tun.as_raw_fd()
+    pub(super) fn packet_mode(&self) -> PacketMode {
+        PacketMode::Fd(self.tun.as_raw_fd())
+    }
+
+    pub(super) fn bind_indices(&self) -> Option<(u32, u32)> {
+        None
+    }
+
+    pub(super) fn phys_dns(&self) -> Vec<IpAddr> {
+        Vec::new()
     }
 }
 
-/// Bring up tun + routing + kill switch for `geph_uid`. Idempotent.
-pub(super) fn setup(geph_uid: u32) -> anyhow::Result<VpnHandle> {
+/// Bring up tun + routing + kill switch for `service_user`. Idempotent.
+pub(super) fn setup(
+    _allow_lan: bool,
+    service_user: Option<(u32, u32)>,
+) -> anyhow::Result<VpnHandle> {
+    let (geph_uid, _) = service_user.context("Linux VPN requires a service user")?;
     firewall_preflight()?;
     let rollback = scopeguard::guard((), |_| cleanup_stale());
 
@@ -94,7 +109,12 @@ pub(super) fn setup(geph_uid: u32) -> anyhow::Result<VpnHandle> {
 /// Reassert the complete Linux VPN configuration without replacing the live tun
 /// handle. All operations are idempotent; the nft batch is atomic and policy
 /// rules are replaced under the already-active kill switch.
-pub(super) fn reconcile(_handle: &mut VpnHandle, geph_uid: u32) -> anyhow::Result<()> {
+pub(super) fn reconcile(
+    _handle: &mut VpnHandle,
+    _allow_lan: bool,
+    service_user: Option<(u32, u32)>,
+) -> anyhow::Result<()> {
+    let (geph_uid, _) = service_user.context("Linux VPN requires a service user")?;
     firewall_preflight()?;
     firewall_install(geph_uid).context("reasserting nft kill switch")?;
     run("ip", &["link", "set", TUN_IFACE, "up"])?;
@@ -184,6 +204,10 @@ pub(super) fn network_snapshot(_handle: &VpnHandle) -> NetworkSnapshot {
 
 pub(super) fn network_check(_snapshot: &NetworkSnapshot) -> super::NetworkAction {
     super::NetworkAction::Healthy
+}
+
+pub(super) async fn wait_network_change() {
+    tokio::time::sleep(Duration::from_secs(60)).await;
 }
 
 fn create_tun() -> anyhow::Result<OwnedFd> {

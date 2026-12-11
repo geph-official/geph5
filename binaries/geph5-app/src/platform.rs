@@ -1267,112 +1267,6 @@ pub(crate) fn kill_child(mut child: Child) {
     tracing::info!(pid, "killed child geph5-client");
 }
 
-#[cfg(target_os = "windows")]
-struct ProcessWaitHandle(::windows::Win32::Foundation::HANDLE);
-
-#[cfg(target_os = "windows")]
-impl Drop for ProcessWaitHandle {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = ::windows::Win32::Foundation::CloseHandle(self.0);
-        }
-    }
-}
-
-/// Open waitable handles for every running instance of a scheduled task.
-///
-/// Taking the handles before requesting task termination avoids all localized
-/// `schtasks` output parsing and gives replacement a real process-lifetime
-/// barrier. `None` means the task is not registered yet.
-#[cfg(target_os = "windows")]
-fn running_task_processes(name: &str) -> anyhow::Result<Option<Vec<ProcessWaitHandle>>> {
-    use ::windows::{
-        Win32::{
-            Foundation::ERROR_FILE_NOT_FOUND,
-            System::{
-                Com::{
-                    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-                    CoUninitialize,
-                },
-                TaskScheduler::{ITaskService, TaskScheduler},
-                Threading::{OpenProcess, PROCESS_SYNCHRONIZE},
-                Variant::{VARIANT, VT_I4},
-            },
-        },
-        core::BSTR,
-    };
-
-    unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED)
-            .context("initializing COM for Task Scheduler")?;
-        let _com = scopeguard::guard((), |_| CoUninitialize());
-
-        let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
-            .context("opening Task Scheduler")?;
-        service
-            .Connect(
-                VARIANT::default(),
-                VARIANT::default(),
-                VARIANT::default(),
-                VARIANT::default(),
-            )
-            .context("connecting to Task Scheduler")?;
-        let root = service
-            .GetFolder(&BSTR::from("\\"))
-            .context("opening Task Scheduler root")?;
-        let task = match root.GetTask(&BSTR::from(name)) {
-            Ok(task) => task,
-            Err(error) if error.code() == ERROR_FILE_NOT_FOUND.to_hresult() => return Ok(None),
-            Err(error) => return Err(error).context("opening Geph Manager task"),
-        };
-        let instances = task
-            .GetInstances(0)
-            .context("enumerating running Geph Manager instances")?;
-        let count = instances
-            .Count()
-            .context("counting running Geph Manager instances")?;
-        let mut handles = Vec::with_capacity(count.max(0) as usize);
-        for index in 1..=count {
-            let mut item_index = VARIANT::default();
-            let item_index_inner = &mut *item_index.Anonymous.Anonymous;
-            item_index_inner.vt = VT_I4;
-            item_index_inner.Anonymous.lVal = index;
-            let instance = instances
-                .get_Item(item_index)
-                .context("reading a running Geph Manager instance")?;
-            let pid = instance
-                .EnginePID()
-                .context("reading the Geph Manager process ID")?;
-            handles.push(ProcessWaitHandle(
-                OpenProcess(PROCESS_SYNCHRONIZE, false, pid)
-                    .with_context(|| format!("opening Geph Manager process {pid}"))?,
-            ));
-        }
-        Ok(Some(handles))
-    }
-}
-
-/// Wait for captured task processes to finish. There is deliberately no
-/// deadline: starting a replacement while the old manager still owns its
-/// WinTUN/WFP state cannot produce a correct system state.
-#[cfg(target_os = "windows")]
-fn wait_for_processes(processes: &[ProcessWaitHandle]) -> anyhow::Result<()> {
-    use ::windows::Win32::{
-        Foundation::WAIT_OBJECT_0,
-        System::Threading::{INFINITE, WaitForSingleObject},
-    };
-
-    for process in processes {
-        if unsafe { WaitForSingleObject(process.0, INFINITE) } != WAIT_OBJECT_0 {
-            anyhow::bail!(
-                "waiting for the previous Geph Manager process failed: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn register_manager() -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -1421,33 +1315,10 @@ pub(crate) fn register_manager() -> anyhow::Result<()> {
         const NAME: &str = "Geph Manager";
         let executable = current_exe_path()?;
 
-        // Subscribe before stopping a legacy scheduled-task manager so an
-        // asynchronous WinTUN device removal cannot race past us. WinTUN removes
-        // an adapter when the process that created it exits; starting a new
-        // creator while that PnP removal is incomplete can collide with the old
-        // software-device instance.
-        let adapter_removal = crate::vpn::prepare_adapter_removal()?;
-
-        // Capture the exact task processes before stopping them. `/End` requests
-        // hard termination but returns before the process has necessarily
-        // exited. Wait on the native process handles without a deadline before
-        // touching the task definition or starting a replacement.
-        let old_processes = running_task_processes(NAME)?;
-        if let Some(old_processes) = &old_processes
-            && !old_processes.is_empty()
-        {
-            run_status("schtasks", &["/End", "/TN", NAME])?;
-            wait_for_processes(old_processes)?;
-            if let Some(adapter_removal) = &adapter_removal {
-                adapter_removal.wait()?;
-            }
-        }
-
+        // Best-effort cleanup of any legacy pre-service scheduled task.
+        let _ = run_status("schtasks", &["/End", "/TN", NAME]);
         let _ = run_status("schtasks", &["/Delete", "/TN", NAME, "/F"]);
-        if let Err(error) = crate::windows_service::register_and_start(&executable) {
-            crate::vpn::cleanup_stale();
-            return Err(error);
-        }
+        crate::windows_service::register_and_start(&executable)?;
         println!("Registered and started the {NAME} Windows service.");
         Ok(())
     }

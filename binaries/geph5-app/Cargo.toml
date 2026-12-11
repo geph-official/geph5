@@ -23,6 +23,7 @@ anyhow = "1.0.104"
 async-trait = "0.1.92"
 blake3 = "1.8.7"
 clap = { version = "4.6.6", features = ["derive"] }
+futures-concurrency = "7.7.1"
 isocountry = "0.3.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.151"
@@ -47,17 +48,7 @@ ipnetwork = "0.21"
 [target.'cfg(windows)'.dependencies]
 wintun = "0.5"
 windows-service = "0.8.1"
-windows = { version = "0.52", features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_System_Com",
-    "Win32_System_Ole",
-    "Win32_System_TaskScheduler",
-    "Win32_System_Threading",
-    "Win32_System_Variant",
-] }
 windows-sys = { version = "0.59", features = [
-    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_Threading",
