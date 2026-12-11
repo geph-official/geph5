@@ -211,6 +211,14 @@ impl PicoMux {
         *self.ping_stats.lock()
     }
 
+    /// Incorporates an external RTT sample (such as passive tunnel-open timing)
+    /// into the mux's smoothed RTT and jitter statistics.
+    pub fn record_rtt(&self, sample: Duration) -> PingStats {
+        let mut guard = self.ping_stats.lock();
+        PingStats::record(&mut guard, sample);
+        guard.expect("stats initialized by record")
+    }
+
     /// Opens a new stream to the peer, putting the given metadata in the stream.
     pub async fn open(&self, metadata: &[u8]) -> std::io::Result<Stream> {
         let (send, recv) = oneshot::channel();

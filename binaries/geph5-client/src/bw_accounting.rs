@@ -16,6 +16,8 @@ pub struct BwAccountant {
     force_refresh_tx: async_channel::Sender<()>,
     force_refresh_rx: async_channel::Receiver<()>,
     accounted_bytes: AtomicU64,
+    /// Ensures at most one active session per exit carries the `!bw-accounting-2` stream.
+    carrier_lock: tokio::sync::Mutex<()>,
 }
 
 impl Default for BwAccountant {
@@ -31,7 +33,13 @@ impl BwAccountant {
             force_refresh_tx,
             force_refresh_rx,
             accounted_bytes: AtomicU64::new(0),
+            carrier_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Acquires exclusive ownership of the `!bw-accounting-2` carrier role for this exit.
+    pub async fn acquire_carrier(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.carrier_lock.lock().await
     }
 
     pub fn notify_bytes(&self, ctx: &AnyCtx<Config>, consumed: usize) {
