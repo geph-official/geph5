@@ -16,12 +16,18 @@ pub struct FrontedHttpTransport {
     pub dns: Option<Vec<SocketAddr>>,
 }
 
+fn broker_http_client() -> reqwest::ClientBuilder {
+    // Fronts require a Host header distinct from the TLS server name.
+    // Keep HTTP/1.1 even when another workspace crate enables HTTP/2.
+    client_builder().http1_only()
+}
+
 #[async_trait]
 impl RpcTransport for FrontedHttpTransport {
     type Error = anyhow::Error;
     async fn call_raw(&self, req: JrpcRequest) -> Result<JrpcResponse, Self::Error> {
         static POOL: LazyLock<reqwest::Client> =
-            LazyLock::new(|| client_builder().build().unwrap());
+            LazyLock::new(|| broker_http_client().build().unwrap());
 
         tracing::debug!(
             method = req.method,
@@ -32,7 +38,7 @@ impl RpcTransport for FrontedHttpTransport {
         let start = Instant::now();
         let url = reqwest::Url::parse(&self.url).context("unparseable broker front URL")?;
         let client = match egress_addrs(&url, self.dns.as_deref()).await? {
-            Some(addrs) => with_dns(client_builder(), addrs)
+            Some(addrs) => with_dns(broker_http_client(), addrs)
                 .build()
                 .context("could not build broker HTTP client")?,
             None => POOL.clone(),
