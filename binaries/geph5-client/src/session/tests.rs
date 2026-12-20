@@ -119,6 +119,51 @@ fn inverse_square_weights_and_weighted_pick() {
     assert_eq!(weighted_pick_index(&weights, 0.9999), 2);
 }
 
+#[tokio::test]
+async fn open_conn_returns_the_exit_resolved_address_for_socks_udp() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let ctx = test_ctx();
+    let (session, peer_mux) = dummy_session(&ctx, 1, [3; 32], Instant::now());
+    insert_active(&ctx, session);
+    let resolved: SocketAddr = "1.1.1.1:123".parse().unwrap();
+    let server = tokio::spawn(async move {
+        let mut stream = peer_mux.accept().await.unwrap();
+        let cmd: RichTunnelCommand = serde_json::from_slice(stream.metadata()).unwrap();
+        assert_eq!(cmd.protocol, "udp");
+        assert_eq!(cmd.host, "example.com:123");
+        geph5_misc_rpc::write_prepend_length(
+            &serde_json::to_vec(&geph5_misc_rpc::tunnel_command::RichTunnelResponse::Success {
+                resolved_addr: resolved,
+                open_ms: None,
+            })
+            .unwrap(),
+            &mut stream,
+        )
+        .await
+        .unwrap();
+        let mut bytes = [0; 4];
+        stream.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"ping");
+        stream.write_all(b"pong").await.unwrap();
+        assert!(stream.read_u8().await.is_err());
+    });
+
+    let (mut stream, actual) = super::tunnel::open_conn_with_addr(&ctx, "udp", "example.com:123")
+        .await
+        .unwrap();
+    assert_eq!(actual, resolved);
+    stream.write_all(b"ping").await.unwrap();
+    let mut bytes = [0; 4];
+    stream.read_exact(&mut bytes).await.unwrap();
+    assert_eq!(&bytes, b"pong");
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 #[test]
 fn retired_session_is_excluded_and_drains_when_last_stream_drops() {
     geph5_rt::block_on(async {

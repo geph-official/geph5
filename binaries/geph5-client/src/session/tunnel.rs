@@ -2,6 +2,7 @@ use anyctx::AnyCtx;
 use anyhow::Context;
 use geph5_misc_rpc::tunnel_command::{RichTunnelCommand, RichTunnelResponse, TunnelCommand};
 use geph5_rt::TimeoutExt;
+use sillad::Pipe as _;
 use std::{
     net::{IpAddr, SocketAddr},
     str::FromStr,
@@ -31,6 +32,15 @@ pub async fn open_conn(
     protocol: &str,
     dest_addr: &str,
 ) -> anyhow::Result<Box<dyn sillad::Pipe>> {
+    Ok(open_conn_with_addr(ctx, protocol, dest_addr).await?.0)
+}
+
+/// Open a connection and return its resolved destination for SOCKS UDP replies.
+pub(crate) async fn open_conn_with_addr(
+    ctx: &AnyCtx<Config>,
+    protocol: &str,
+    dest_addr: &str,
+) -> anyhow::Result<(Box<dyn sillad::Pipe>, SocketAddr)> {
     let dest_addr = if let Ok(sock_addr) = SocketAddr::from_str(dest_addr)
         && let IpAddr::V4(v4) = sock_addr.ip()
         && let Some(orig) = fake_dns_backtranslate(ctx, v4)
@@ -58,7 +68,12 @@ pub async fn open_conn(
             dest_addr = debug(dest_addr),
             "passing through whitelisted address"
         );
-        return Ok(Box::new(crate::bound_dialer::connect_addrs(&addrs).await?));
+        let conn = crate::bound_dialer::connect_addrs(&addrs).await?;
+        let remote = conn
+            .remote_addr()
+            .context("direct connection has no peer address")?
+            .parse()?;
+        return Ok((Box::new(conn), remote));
     }
 
     let cmd = RichTunnelCommand {
@@ -70,7 +85,9 @@ pub async fn open_conn(
 
     for attempt in 0..2 {
         match open_tunnel_on_session(ctx, &session, &cmd).await {
-            Ok(conn) => return Ok(wrap_stream(ctx, session, conn)),
+            Ok((conn, resolved_addr)) => {
+                return Ok((wrap_stream(ctx, session, conn), resolved_addr));
+            }
             Err(OpenTunnelError::RemoteRejected(err)) => return Err(err),
             Err(OpenTunnelError::Transport(err)) => {
                 let (dead_id, dead_bridge, died) =
@@ -128,7 +145,7 @@ async fn open_tunnel_on_session(
     ctx: &AnyCtx<Config>,
     session: &Session,
     cmd: &RichTunnelCommand,
-) -> Result<picomux::Stream, OpenTunnelError> {
+) -> Result<(picomux::Stream, SocketAddr), OpenTunnelError> {
     open_tunnel_on_session_with_timeout(ctx, session, cmd, TUNNEL_OPEN_TIMEOUT).await
 }
 
@@ -137,7 +154,7 @@ pub(super) async fn open_tunnel_on_session_with_timeout(
     session: &Session,
     cmd: &RichTunnelCommand,
     timeout: Duration,
-) -> Result<picomux::Stream, OpenTunnelError> {
+) -> Result<(picomux::Stream, SocketAddr), OpenTunnelError> {
     session.pending_opens.fetch_add(1, Ordering::Relaxed);
     scopeguard::defer!({
         session.pending_opens.fetch_sub(1, Ordering::Relaxed);
@@ -174,8 +191,11 @@ pub(super) async fn open_tunnel_on_session_with_timeout(
     let resp: RichTunnelResponse = serde_json::from_slice(&open_response)
         .context("could not parse tunnel open response")
         .map_err(OpenTunnelError::Transport)?;
-    let open_ms = match resp {
-        RichTunnelResponse::Success { open_ms, .. } => open_ms,
+    let (open_ms, resolved_addr) = match resp {
+        RichTunnelResponse::Success {
+            open_ms,
+            resolved_addr,
+        } => (open_ms, resolved_addr),
         RichTunnelResponse::Fail(error) => {
             tracing::debug!(
                 session_id = session.id, bridge = %session.bridge_addr,
@@ -201,7 +221,7 @@ pub(super) async fn open_tunnel_on_session_with_timeout(
         srtt_ms = stats.srtt.as_millis(), jitter_ms = stats.jitter.as_millis(),
         "tunnel opened"
     );
-    Ok(stream)
+    Ok((stream, resolved_addr))
 }
 
 /// Whether a whitelisted host must be resolved via AliDNS instead of the system

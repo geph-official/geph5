@@ -29,6 +29,7 @@ use self::{
 };
 
 pub(crate) use self::pool::{connected_infos, has_connected_sessions};
+pub(crate) use self::tunnel::open_conn_with_addr;
 pub use self::tunnel::open_conn;
 
 #[tracing::instrument(skip_all)]
