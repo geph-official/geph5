@@ -44,6 +44,12 @@ fn main() -> anyhow::Result<()> {
         })
         .transpose()
         .context("invalid inherited VPN descriptor")?;
+    scopeguard::defer! { geph5_client::logging::shutdown_logging(); }
+    ctrlc::set_handler(|| {
+        geph5_client::logging::shutdown_logging();
+        std::process::exit(0);
+    })
+    .context("could not install termination handler")?;
     let config: serde_json::Value = serde_saphyr::from_slice(&std::fs::read(args.config)?)?;
     let config: Config = serde_json::from_value(config)?;
     #[cfg(unix)]

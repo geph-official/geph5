@@ -34,10 +34,10 @@ fn resolve_db_path(ctx: &AnyCtx<Config>) -> String {
         })
 }
 
-fn connect_uri_for(db_path: &str, mem_prefix: &str) -> String {
+fn connect_uri_for(db_path: &str) -> String {
     if db_path == ":memory:" || db_path == "sqlite::memory:" {
         format!(
-            "file:{mem_prefix}-{:016x}?mode=memory&cache=shared",
+            "file:geph5-mem-{:016x}?mode=memory&cache=shared",
             rand::random::<u64>()
         )
     } else {
@@ -51,7 +51,7 @@ pub static DATABASE: CtxField<SqlitePool> = |ctx| {
     // Give each `:memory:` context its own named shared-cache URI so multiple
     // pooled connections share the same in-memory DB without colliding with
     // other `Client` instances in the same process (e.g. parallel tests).
-    let connect_uri = connect_uri_for(&db_path, "geph5-mem");
+    let connect_uri = connect_uri_for(&db_path);
     let options = SqliteConnectOptions::from_str(&connect_uri)
         .unwrap()
         .create_if_missing(true)
@@ -81,29 +81,6 @@ pub static DATABASE: CtxField<SqlitePool> = |ctx| {
                 Ok(())
             })
         })
-        .connect_lazy_with(options)
-};
-
-/// Dedicated SQLite pool for persisted JSON logs so high-volume log writes and
-/// startup pruning can never contend for the write lock on `DATABASE`.
-pub static LOG_DATABASE: CtxField<SqlitePool> = |ctx| {
-    let base_path = resolve_db_path(ctx);
-    let log_path = if base_path == ":memory:" || base_path == "sqlite::memory:" {
-        base_path
-    } else {
-        format!("{base_path}-logs")
-    };
-    let connect_uri = connect_uri_for(&log_path, "geph5-logs-mem");
-    let options = SqliteConnectOptions::from_str(&connect_uri)
-        .unwrap()
-        .create_if_missing(true)
-        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
-        .busy_timeout(Duration::from_secs(30));
-
-    PoolOptions::new()
-        .min_connections(1)
-        .max_connections(4)
         .connect_lazy_with(options)
 };
 
