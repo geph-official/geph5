@@ -209,6 +209,24 @@ mod windows_bind {
             .filter(|&i| i != 0)
     }
 
+    /// Winsock expects the interface index in network byte order for IPv4 and
+    /// host byte order for IPv6. Both socket options are numbered 31.
+    const fn unicast_if_value(v6: bool, idx: u32) -> u32 {
+        if v6 { idx } else { idx.to_be() }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn unicast_if_byte_order() {
+            // IPv4: network byte order (21 -> 0x15000000); IPv6: host order.
+            assert_eq!(unicast_if_value(false, 21), 0x1500_0000);
+            assert_eq!(unicast_if_value(true, 21), 21);
+        }
+    }
+
     fn bind_if4() -> Option<u32> {
         static V: OnceLock<Option<u32>> = OnceLock::new();
         *V.get_or_init(|| env_index("GEPH_VPN_BIND_IF4"))
@@ -247,13 +265,13 @@ mod windows_bind {
     pub async fn connect_unicast_if(
         dest: SocketAddr,
     ) -> std::io::Result<Option<tokio::net::TcpStream>> {
-        let (level, optname, idx) = match dest {
+        let (level, optname, value) = match dest {
             SocketAddr::V4(_) => match bind_if4() {
-                Some(i) => (IPPROTO_IP, IP_UNICAST_IF, i),
+                Some(i) => (IPPROTO_IP, IP_UNICAST_IF, unicast_if_value(false, i)),
                 None => return Ok(None),
             },
             SocketAddr::V6(_) => match bind_if6() {
-                Some(i) => (IPPROTO_IPV6, IPV6_UNICAST_IF, i),
+                Some(i) => (IPPROTO_IPV6, IPV6_UNICAST_IF, unicast_if_value(true, i)),
                 None => return Ok(None),
             },
         };
@@ -261,13 +279,6 @@ mod windows_bind {
         let socket = match dest {
             SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
             SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
-        };
-        // Quirk: IP_UNICAST_IF takes the index in *network* byte order, while
-        // IPV6_UNICAST_IF takes it in host byte order.
-        let value: u32 = if optname == IP_UNICAST_IF {
-            idx.to_be()
-        } else {
-            idx
         };
         let rc = unsafe {
             setsockopt(
