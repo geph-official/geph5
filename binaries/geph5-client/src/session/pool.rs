@@ -198,6 +198,12 @@ impl SessionPool {
         self.counts().0
     }
 
+    #[cfg(test)]
+    pub(super) fn demand_snapshot(&self) -> (usize, Option<Instant>) {
+        let inner = self.inner.lock();
+        (inner.opens_since_scale_up, inner.last_open_at)
+    }
+
     pub(super) fn accountant_for(&self, exit_pubkey: [u8; 32]) -> Arc<BwAccountant> {
         let mut inner = self.inner.lock();
         inner.accountants.retain(|_, w| w.strong_count() > 0);
@@ -257,14 +263,24 @@ impl SessionPool {
         let mut inner = self.inner.lock();
         let mut wake_scaler = false;
         if record_activity {
+            // wait_until may check again after registering its waker. An empty
+            // pool must neither create demand nor notify the same waiter.
+            let live = inner.entries.iter().filter(|e| e.session.mux.is_alive());
+            let mut count = 0;
+            let mut streams = 0;
+            let mut selectable = false;
+            for entry in live {
+                count += 1;
+                streams += entry.session.open_streams();
+                selectable |= Some(entry.session.id) != exclude_id;
+            }
+            if !selectable {
+                return None;
+            }
             inner.last_open_at = Some(Instant::now());
             inner.opens_since_scale_up = inner.opens_since_scale_up.saturating_add(1);
-            let live_active = inner.entries.iter().filter(|e| e.session.mux.is_alive());
-            let (cnt, streams) =
-                live_active.fold((0, 0), |(c, s), e| (c + 1, s + e.session.open_streams()));
-            if cnt < MAX_TARGET_ACTIVE && (inner.opens_since_scale_up == 2 || streams >= cnt) {
-                wake_scaler = true;
-            }
+            wake_scaler =
+                count < MAX_TARGET_ACTIVE && (inner.opens_since_scale_up == 2 || streams >= count);
         }
 
         let candidates: Vec<&Arc<Session>> = inner
@@ -274,10 +290,6 @@ impl SessionPool {
             .filter(|s| s.mux.is_alive() && Some(s.id) != exclude_id)
             .collect();
         if candidates.is_empty() {
-            drop(inner);
-            if wake_scaler {
-                self.notify.notify_all();
-            }
             return None;
         }
 

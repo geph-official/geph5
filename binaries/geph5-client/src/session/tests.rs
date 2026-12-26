@@ -120,6 +120,47 @@ fn inverse_square_weights_and_weighted_pick() {
 }
 
 #[test]
+fn empty_selection_waits_for_insert_and_counts_one_open() {
+    use std::task::{Context, Poll, Wake, Waker};
+
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    geph5_rt::block_on(async {
+        let ctx = test_ctx();
+        let pool = ctx.get(POOL);
+        let wakes = Arc::new(WakeCount::default());
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut waiter = std::pin::pin!(pool.notify.wait_until(|| pool.select(None, true)));
+
+        for _ in 0..16 {
+            assert!(waiter.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+        assert_eq!(pool.demand_snapshot(), (0, None));
+
+        let (session, _peer) = dummy_session(&ctx, 42, [9; 32], Instant::now());
+        insert_active(&ctx, session);
+        assert!(wakes.0.load(Ordering::SeqCst) > 0);
+        let Poll::Ready(selected) = waiter.as_mut().poll(&mut cx) else {
+            panic!("inserting a session should unblock the waiting open");
+        };
+        assert_eq!(selected.id, 42);
+        let demand = pool.demand_snapshot();
+        assert!(matches!(demand, (1, Some(_))));
+        assert!(pool.select(Some(42), true).is_none());
+        assert_eq!(pool.demand_snapshot(), demand);
+        pool.clear_active();
+    });
+}
+
+#[test]
 fn retired_session_is_excluded_and_drains_when_last_stream_drops() {
     geph5_rt::block_on(async {
         let ctx = test_ctx();
