@@ -63,13 +63,64 @@ pub async fn open_conn(
 
     let cmd = RichTunnelCommand {
         protocol: protocol.to_string(),
-        host: dest_addr.clone(),
+        host: dest_addr,
     };
+    open_tunneled(ctx, &cmd, false).await
+}
+
+// Only VPN DNS can use the alternate OPEN. The exit acknowledges a numeric
+// UDP/53 stream before receiving the first DNS packet. SOCKS, TCP and spoofed
+// DNS do not enter this path.
+pub(crate) async fn open_vpn_dns(
+    ctx: &AnyCtx<Config>,
+    resolver: SocketAddr,
+) -> anyhow::Result<Box<dyn sillad::Pipe>> {
+    if !cfg!(windows)
+        || !crate::bound_dialer::binding_active()
+        || !resolver.is_ipv4()
+        || resolver.port() != 53
+    {
+        return open_conn(ctx, "udp", &resolver.to_string()).await;
+    }
+    let cmd = RichTunnelCommand {
+        protocol: "udp".into(),
+        host: resolver.to_string(),
+    };
+    open_tunneled(ctx, &cmd, true).await
+}
+
+fn dns_grace(session: &Session) -> Duration {
+    // Two jitter-adjusted round trips. Leave cold and high-latency links
+    // enough time for an ordinary reply without speculating on every lookup.
+    let ms = session.quality_score_ms().unwrap_or(500.0);
+    Duration::from_secs_f64((2.0 * ms).clamp(500.0, 2000.0) / 1000.0)
+}
+
+pub(super) async fn open_tunneled(
+    ctx: &AnyCtx<Config>,
+    cmd: &RichTunnelCommand,
+    vpn_dns: bool,
+) -> anyhow::Result<Box<dyn sillad::Pipe>> {
     let pool = ctx.get(POOL);
     let mut session = pool.notify.wait_until(|| pool.select(None, true)).await;
 
     for attempt in 0..2 {
-        match open_tunnel_on_session(ctx, &session, &cmd).await {
+        let result = if vpn_dns && attempt == 0 {
+            let primary = open_tunnel_on_session(ctx, &session, cmd);
+            tokio::pin!(primary);
+            match tokio::time::timeout(dns_grace(&session), &mut primary).await {
+                Ok(response) => response,
+                Err(_) => {
+                    if let Some(other) = pool.dns_alternate(&session, Instant::now()) {
+                        return finish_dns_open(ctx, cmd, &session, primary, other).await;
+                    }
+                    primary.await
+                }
+            }
+        } else {
+            open_tunnel_on_session(ctx, &session, cmd).await
+        };
+        match result {
             Ok(conn) => return Ok(wrap_stream(ctx, session, conn)),
             Err(OpenTunnelError::RemoteRejected(err)) => return Err(err),
             Err(OpenTunnelError::Transport(err)) => {
@@ -82,7 +133,7 @@ pub async fn open_conn(
                 {
                     tracing::debug!(
                         failed_session_id = dead_id, fallback_session_id = fallback.id,
-                        protocol, host = %dest_addr, err = %format_args!("{err:#}"),
+                        protocol = %cmd.protocol, host = %cmd.host, err = %format_args!("{err:#}"),
                         "retrying tunnel open on another healthy session"
                     );
                     session = fallback;
@@ -90,7 +141,7 @@ pub async fn open_conn(
                 }
                 tracing::warn!(
                     session_id = dead_id, bridge = %dead_bridge,
-                    protocol, host = %dest_addr, err = %format_args!("{err:#}"),
+                    protocol = %cmd.protocol, host = %cmd.host, err = %format_args!("{err:#}"),
                     "tunnel open failed on session"
                 );
                 return Err(err);
@@ -98,6 +149,48 @@ pub async fn open_conn(
         }
     }
     unreachable!()
+}
+
+// Only the winning stream reaches the forwarding loop. Dropping the other
+// OPEN releases its pending count and stream without sending any DNS bytes.
+async fn finish_dns_open(
+    ctx: &AnyCtx<Config>,
+    cmd: &RichTunnelCommand,
+    session: &Arc<Session>,
+    mut primary: impl Future<Output = Result<picomux::Stream, OpenTunnelError>> + Unpin,
+    other: Arc<Session>,
+) -> anyhow::Result<Box<dyn sillad::Pipe>> {
+    tracing::debug!(
+        session_id = session.id,
+        alternate_id = other.id,
+        "VPN DNS open delayed, trying same exit on another session"
+    );
+    let backup = open_tunnel_on_session(ctx, &other, cmd);
+    tokio::pin!(backup);
+    let (winner, stream) = tokio::select! {
+        biased;
+        res = &mut primary => match res {
+            Ok(stream) => (session.clone(), stream),
+            Err(OpenTunnelError::RemoteRejected(err)) => return Err(err),
+            Err(OpenTunnelError::Transport(_)) => (other.clone(), backup.await.map_err(open_error)?),
+        },
+        res = &mut backup => match res {
+            Ok(stream) => (other.clone(), stream),
+            Err(_) => (session.clone(), primary.await.map_err(open_error)?),
+        },
+    };
+    tracing::debug!(
+        session_id = session.id,
+        winner_id = winner.id,
+        "VPN DNS open selected"
+    );
+    Ok(wrap_stream(ctx, winner, stream))
+}
+
+fn open_error(err: OpenTunnelError) -> anyhow::Error {
+    match err {
+        OpenTunnelError::Transport(err) | OpenTunnelError::RemoteRejected(err) => err,
+    }
 }
 
 pub(super) fn wrap_stream(

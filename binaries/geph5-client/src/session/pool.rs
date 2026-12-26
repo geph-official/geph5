@@ -29,6 +29,9 @@ const SCALE_DOWN_COOLDOWN_SECS: (u64, u64) = (45, 120);
 pub(super) const IDLE_THRESHOLD_SECS: (u64, u64) = (120, 240);
 pub(super) const ROTATION_INTERVAL_SECS: (u64, u64) = (8 * 60, 12 * 60);
 pub(super) const ROTATION_RETRY_SECS: (u64, u64) = (60, 120);
+// Avoid assigning a burst of opens to a path whose most recent RTT
+// predates a stalled DNS OPEN. Keep the hold shorter than a scale-up interval.
+const DNS_STALL_HOLD: Duration = Duration::from_secs(4);
 const ACTIVE_DEMAND_WINDOW: Duration = Duration::from_secs(30);
 const MIN_QUALITY_SCORE_MS: f64 = 10.0;
 const DEFAULT_QUALITY_SCORE_MS: f64 = 100.0;
@@ -149,6 +152,13 @@ impl Drop for StreamKeepalive {
 pub(super) struct ActiveEntry {
     pub(super) session: Arc<Session>,
     pub(super) driver: geph5_rt::Task<()>,
+    pub(super) dns_stall_until: Option<Instant>,
+}
+
+impl ActiveEntry {
+    fn dns_stalled(&self, now: Instant) -> bool {
+        self.dns_stall_until.is_some_and(|until| now < until)
+    }
 }
 
 struct PoolInner {
@@ -247,6 +257,51 @@ impl SessionPool {
         (entry, id, streams)
     }
 
+    #[cfg(test)]
+    pub(super) fn opens_since_scale_up(&self) -> usize {
+        self.inner.lock().opens_since_scale_up
+    }
+
+    // A DNS OPEN does not wait for the target to connect. When it stalls, the
+    // last completed RTT may be badly out of date. Reserve at most one extra
+    // OPEN per affected session per interval, without counting user demand twice.
+    pub(super) fn dns_alternate(&self, primary: &Session, now: Instant) -> Option<Arc<Session>> {
+        let mut inner = self.inner.lock();
+        let index = inner
+            .entries
+            .iter()
+            .position(|e| e.session.id == primary.id)?;
+        if inner.entries[index].dns_stalled(now) {
+            return None;
+        }
+        let alternate = inner
+            .entries
+            .iter()
+            .filter(|e| !e.dns_stalled(now))
+            .map(|e| &e.session)
+            .filter(|s| {
+                s.id != primary.id && s.mux.is_alive()
+                    // Accountants are shared by sessions authenticated to the
+                    // same exit key, never just by city or bridge address.
+                    && Arc::ptr_eq(&s.accounting, &primary.accounting)
+            })
+            .filter_map(|s| {
+                Some((
+                    session_weight(
+                        s.quality_score_ms()?,
+                        s.pending_opens.load(Ordering::Relaxed) as f64,
+                    ),
+                    s,
+                ))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, s)| s.clone())?;
+        // Keep serving existing streams. A short hold covers a burst of
+        // retries even if the alternate wins and cancels the slow sample.
+        inner.entries[index].dns_stall_until = Some(now + DNS_STALL_HOLD);
+        Some(alternate)
+    }
+
     /// Picks a healthy active session via inverse-square quality weighting
     /// (`weight = 1 / ((srtt + 2 * jitter) * (1 + 0.25 * pending_opens))^2`).
     pub(super) fn select(
@@ -267,11 +322,11 @@ impl SessionPool {
             }
         }
 
-        let candidates: Vec<&Arc<Session>> = inner
+        let now = Instant::now();
+        let mut candidates: Vec<&ActiveEntry> = inner
             .entries
             .iter()
-            .map(|e| &e.session)
-            .filter(|s| s.mux.is_alive() && Some(s.id) != exclude_id)
+            .filter(|e| e.session.mux.is_alive() && Some(e.session.id) != exclude_id)
             .collect();
         if candidates.is_empty() {
             drop(inner);
@@ -281,19 +336,27 @@ impl SessionPool {
             return None;
         }
 
+        // Never strand a caller if the last healthy alternative disappears.
+        if candidates.iter().any(|e| !e.dns_stalled(now)) {
+            candidates.retain(|e| !e.dns_stalled(now));
+        }
+
         let mut known: Vec<f64> = candidates
             .iter()
-            .filter_map(|s| s.quality_score_ms())
+            .filter_map(|e| e.session.quality_score_ms())
             .collect();
         let median = median_f64(&mut known).unwrap_or(DEFAULT_QUALITY_SCORE_MS);
         let weights: Vec<f64> = candidates
             .iter()
-            .map(|s| {
+            .map(|e| {
+                let s = &e.session;
                 let base = s.quality_score_ms().unwrap_or(median);
                 session_weight(base, s.pending_opens.load(Ordering::Relaxed) as f64)
             })
             .collect();
-        let chosen = candidates[weighted_pick_index(&weights, rand::rng().random::<f64>())].clone();
+        let chosen = candidates[weighted_pick_index(&weights, rand::rng().random::<f64>())]
+            .session
+            .clone();
         drop(inner);
 
         if wake_scaler {
