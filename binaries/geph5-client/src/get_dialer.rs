@@ -332,9 +332,69 @@ fn dialer_from_exit_route(
     } = exit_route;
 
     let combined_routes = combine_exit_route(exit.clone(), route, ctx.init().allow_direct);
-    let bridge_dialer = build_preferring_dialer(ctx, &combined_routes, preferred_addr);
+    let bridge_dialer = if cfg!(windows)
+        && crate::bound_dialer::binding_active()
+        && !ctx.init().allow_direct
+        && let Some(current) = preferred_addr
+        && crate::session::reserve_diversification(ctx, current)
+    {
+        build_diverse_bridge_dialer(ctx, &combined_routes, current)
+    } else {
+        build_preferring_dialer(ctx, &combined_routes, preferred_addr)
+    };
 
     Ok((exit_pubkey, exit, bridge_dialer))
+}
+
+// Pick only an immediate sibling from the existing route. Preserve ordered
+// fallbacks, address family and delayed branches. Never invent an endpoint.
+fn alternate_bridge(
+    route: &RouteDescriptor,
+    current: SocketAddr,
+    deaths: &EarlyDeathTracker,
+) -> Option<SocketAddr> {
+    match route {
+        RouteDescriptor::Tcp(addr) => (addr.is_ipv4() == current.is_ipv4()
+            && addr.ip() != current.ip()
+            && !deaths.is_penalized(*addr))
+        .then_some(*addr),
+        RouteDescriptor::Race(branches) => branches
+            .iter()
+            .find_map(|r| alternate_bridge(r, current, deaths)),
+        RouteDescriptor::Fallback(branches) => alternate_bridge(branches.first()?, current, deaths),
+        RouteDescriptor::Sosistab3 { lower, .. }
+        | RouteDescriptor::PlainTls { lower, .. }
+        | RouteDescriptor::Timeout { lower, .. }
+        | RouteDescriptor::Delay {
+            milliseconds: 0,
+            lower,
+        }
+        | RouteDescriptor::ConnTest { lower, .. }
+        | RouteDescriptor::Hex { lower }
+        | RouteDescriptor::Meeklike { lower, .. } => alternate_bridge(lower, current, deaths),
+        RouteDescriptor::Delay { .. } | RouteDescriptor::Other(_) => None,
+    }
+}
+
+fn build_diverse_bridge_dialer(
+    ctx: &AnyCtx<Config>,
+    route: &RouteDescriptor,
+    current: SocketAddr,
+) -> DynDialer {
+    if let Some(other) = alternate_bridge(route, current, ctx.get(EARLY_DEATHS))
+        && let Some((branch, Some(rest))) = split_branch(route, other, true)
+        && split_preferred_route(&rest, current).is_some()
+    {
+        // Keep the known bridge as the next choice before racing the rest.
+        tracing::info!("trying a distinct bridge IP for VPN scale-up");
+        return PreferredDialer {
+            preferred: route_to_dialer(ctx, &branch),
+            fallback: build_preferring_dialer(ctx, &rest, Some(current)),
+            fallback_delay: PREFERRED_FALLBACK_DELAY,
+        }
+        .dynamic();
+    }
+    build_preferring_dialer(ctx, route, Some(current))
 }
 
 fn build_preferring_dialer(
@@ -375,10 +435,21 @@ fn split_preferred_route(
     route: &RouteDescriptor,
     target: SocketAddr,
 ) -> Option<(RouteDescriptor, Option<RouteDescriptor>)> {
+    split_branch(route, target, false)
+}
+
+// A route can repeat a socket under different transports or delays. For the
+// second session extract only a branch which passed the eligibility check.
+fn split_branch(
+    route: &RouteDescriptor,
+    target: SocketAddr,
+    immediate_only: bool,
+) -> Option<(RouteDescriptor, Option<RouteDescriptor>)> {
     match route {
+        RouteDescriptor::Delay { milliseconds, .. } if immediate_only && *milliseconds != 0 => None,
         RouteDescriptor::Tcp(addr) => (*addr == target).then(|| (route.clone(), None)),
         RouteDescriptor::Sosistab3 { cookie, lower } => {
-            let (pref, rest) = split_preferred_route(lower, target)?;
+            let (pref, rest) = split_branch(lower, target, immediate_only)?;
             Some((
                 RouteDescriptor::Sosistab3 {
                     cookie: cookie.clone(),
@@ -391,7 +462,7 @@ fn split_preferred_route(
             ))
         }
         RouteDescriptor::PlainTls { sni_domain, lower } => {
-            let (pref, rest) = split_preferred_route(lower, target)?;
+            let (pref, rest) = split_branch(lower, target, immediate_only)?;
             Some((
                 RouteDescriptor::PlainTls {
                     sni_domain: sni_domain.clone(),
@@ -407,7 +478,7 @@ fn split_preferred_route(
             milliseconds,
             lower,
         } => {
-            let (pref, rest) = split_preferred_route(lower, target)?;
+            let (pref, rest) = split_branch(lower, target, immediate_only)?;
             Some((
                 RouteDescriptor::Timeout {
                     milliseconds: *milliseconds,
@@ -423,7 +494,7 @@ fn split_preferred_route(
             milliseconds,
             lower,
         } => {
-            let (pref, rest) = split_preferred_route(lower, target)?;
+            let (pref, rest) = split_branch(lower, target, immediate_only)?;
             Some((
                 pref,
                 rest.map(|r| RouteDescriptor::Delay {
@@ -433,7 +504,7 @@ fn split_preferred_route(
             ))
         }
         RouteDescriptor::ConnTest { ping_count, lower } => {
-            let (pref, rest) = split_preferred_route(lower, target)?;
+            let (pref, rest) = split_branch(lower, target, immediate_only)?;
             Some((
                 RouteDescriptor::ConnTest {
                     ping_count: *ping_count,
@@ -446,7 +517,7 @@ fn split_preferred_route(
             ))
         }
         RouteDescriptor::Hex { lower } => {
-            let (pref, rest) = split_preferred_route(lower, target)?;
+            let (pref, rest) = split_branch(lower, target, immediate_only)?;
             Some((
                 RouteDescriptor::Hex {
                     lower: Box::new(pref),
@@ -455,7 +526,7 @@ fn split_preferred_route(
             ))
         }
         RouteDescriptor::Meeklike { key, cfg, lower } => {
-            let (pref, rest) = split_preferred_route(lower, target)?;
+            let (pref, rest) = split_branch(lower, target, immediate_only)?;
             Some((
                 RouteDescriptor::Meeklike {
                     key: key.clone(),
@@ -472,7 +543,10 @@ fn split_preferred_route(
         RouteDescriptor::Race(branches) | RouteDescriptor::Fallback(branches) => {
             let is_race = matches!(route, RouteDescriptor::Race(_));
             for (idx, branch) in branches.iter().enumerate() {
-                if let Some((pref, rest_branch)) = split_preferred_route(branch, target) {
+                if immediate_only && !is_race && idx != 0 {
+                    break;
+                }
+                if let Some((pref, rest_branch)) = split_branch(branch, target, immediate_only) {
                     let mut remaining = Vec::with_capacity(branches.len());
                     for (i, other) in branches.iter().enumerate() {
                         if i == idx {
@@ -814,6 +888,15 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_secs(1));
     }
 
+    // Windows may take longer to report a closed loopback port than the
+    // fallback delay. Bound the failing branch, not the assertions.
+    fn short_failure_route(addr: SocketAddr) -> RouteDescriptor {
+        RouteDescriptor::Timeout {
+            milliseconds: 150,
+            lower: Box::new(RouteDescriptor::Tcp(addr)),
+        }
+    }
+
     #[tokio::test]
     async fn failed_diagnostic_route_cannot_fall_back_to_direct_exit() {
         use sillad::dialer::Dialer;
@@ -823,7 +906,7 @@ mod tests {
         drop(closed);
         let mut forced = sample_exit_route(u64::MAX);
         forced.exit.c2e_listen = direct.local_addr().unwrap();
-        forced.route = RouteDescriptor::Tcp(closed_addr);
+        forced.route = short_failure_route(closed_addr);
         let mut cfg = test_config();
         cfg.allow_direct = true;
         cfg.diagnostic_route = Some(forced);
@@ -927,16 +1010,102 @@ mod tests {
         );
     }
 
+    #[test]
+    fn second_bridge_ignores_same_ip_penalties_delays_and_ordered_backups() {
+        let deaths = EarlyDeathTracker::default();
+        let current: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let penalized = "[2001:db8::2]:443".parse().unwrap();
+        let other = "[2001:db8::3]:443".parse().unwrap();
+        for ago in [30, 15, 0] {
+            deaths.record_at(
+                penalized,
+                Duration::ZERO,
+                Instant::now() - Duration::from_secs(ago),
+            );
+        }
+        let mut routes = vec![
+            RouteDescriptor::Tcp(current),
+            RouteDescriptor::Tcp("[2001:db8::1]:444".parse().unwrap()),
+            RouteDescriptor::Tcp("192.0.2.2:443".parse().unwrap()),
+            RouteDescriptor::Tcp(penalized),
+            RouteDescriptor::Delay {
+                milliseconds: 5000,
+                lower: Box::new(RouteDescriptor::Tcp("[2001:db8::4]:443".parse().unwrap())),
+            },
+            RouteDescriptor::Fallback(vec![
+                RouteDescriptor::Tcp(current),
+                RouteDescriptor::Tcp("[2001:db8::5]:443".parse().unwrap()),
+            ]),
+        ];
+        assert_eq!(
+            alternate_bridge(&RouteDescriptor::Race(routes.clone()), current, &deaths),
+            None
+        );
+        routes.push(RouteDescriptor::Hex {
+            lower: Box::new(RouteDescriptor::Tcp(other)),
+        });
+        assert_eq!(
+            alternate_bridge(&RouteDescriptor::Race(routes), current, &deaths),
+            Some(other)
+        );
+    }
+
+    #[test]
+    fn second_bridge_never_promotes_a_delayed_copy_of_an_address() {
+        let other = "[2001:db8::3]:443".parse().unwrap();
+        let route = RouteDescriptor::Race(vec![
+            RouteDescriptor::Delay {
+                milliseconds: 5000,
+                lower: Box::new(RouteDescriptor::Tcp(other)),
+            },
+            RouteDescriptor::Hex {
+                lower: Box::new(RouteDescriptor::Tcp(other)),
+            },
+        ]);
+        let (chosen, rest) = split_branch(&route, other, true).unwrap();
+        assert!(matches!(chosen, RouteDescriptor::Hex { .. }));
+        assert!(matches!(
+            rest,
+            Some(RouteDescriptor::Delay {
+                milliseconds: 5000,
+                ..
+            })
+        ));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn second_bridge_uses_other_ip_then_known_bridge_on_failure() {
+        let ctx = AnyCtx::new(test_config());
+        let old = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let current = old.local_addr().unwrap();
+        let new = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+        let other = new.local_addr().unwrap();
+        let route = RouteDescriptor::Race(vec![
+            RouteDescriptor::Tcp(current),
+            RouteDescriptor::Timeout {
+                milliseconds: 150,
+                lower: Box::new(RouteDescriptor::Tcp(other)),
+            },
+        ]);
+        let dialer = build_diverse_bridge_dialer(&ctx, &route, current);
+        let first = dialer.dial().await.unwrap();
+        assert_eq!(first.remote_addr().unwrap().parse(), Ok(other));
+        drop(new);
+        let second = dialer.dial().await.unwrap();
+        assert_eq!(second.remote_addr().unwrap().parse(), Ok(current));
+    }
+
     #[tokio::test]
     async fn preferred_dialer_falls_back_immediately_on_fast_failure() {
         let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let closed_addr = closed.local_addr().unwrap();
-        drop(closed);
         let fallback = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let fb_addr = fallback.local_addr().unwrap();
+        drop(closed);
 
         let route = RouteDescriptor::Race(vec![
-            RouteDescriptor::Tcp(closed_addr),
+            short_failure_route(closed_addr),
             RouteDescriptor::Tcp(fb_addr),
         ]);
 

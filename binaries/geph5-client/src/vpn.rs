@@ -174,8 +174,11 @@ pub async fn vpn_loop(ctx: &AnyCtx<crate::Config>) -> anyhow::Result<()> {
                                 captured.send(&fake_dns_respond(&ctx_clone, &pkt)?).await?;
                             }
                         } else {
-                            let tunneled =
-                                open_conn(&ctx_clone, "udp", &peer_addr.to_string()).await?;
+                            let tunneled = if peer_addr.port() == 53 {
+                                crate::session::open_vpn_dns(&ctx_clone, peer_addr).await?
+                            } else {
+                                open_conn(&ctx_clone, "udp", &peer_addr.to_string()).await?
+                            };
                             let (mut read_tunneled, mut write_tunneled) =
                                 tokio::io::split(tunneled);
                             let up_loop = async {

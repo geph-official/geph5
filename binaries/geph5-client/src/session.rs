@@ -30,6 +30,12 @@ use self::{
 
 pub(crate) use self::pool::{connected_infos, has_connected_sessions};
 pub use self::tunnel::open_conn;
+pub(crate) use self::tunnel::open_vpn_dns;
+
+pub(crate) fn reserve_diversification(ctx: &AnyCtx<Config>, current: SocketAddr) -> bool {
+    ctx.get(POOL)
+        .reserve_diversification(current, std::time::Instant::now())
+}
 
 #[tracing::instrument(skip_all)]
 pub async fn run_session(ctx: AnyCtx<Config>) -> Infallible {
@@ -216,6 +222,7 @@ async fn establish_and_activate(
         ActiveEntry {
             session: session.clone(),
             driver,
+            dns_stall_until: None,
         },
         bump_cooldown,
     );

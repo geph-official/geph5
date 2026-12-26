@@ -81,7 +81,14 @@ fn dummy_session(
 
 fn insert_active(ctx: &AnyCtx<Config>, session: Arc<Session>) {
     let driver = geph5_rt::spawn(drive_active_session(ctx.clone(), session.clone()));
-    ctx.get(POOL).insert(ActiveEntry { session, driver }, false);
+    ctx.get(POOL).insert(
+        ActiveEntry {
+            session,
+            driver,
+            dns_stall_until: None,
+        },
+        false,
+    );
 }
 
 #[test]
@@ -260,5 +267,317 @@ fn open_tunnel_timeout_kills_session_and_triggers_cleanup() {
             .timeout(Duration::from_secs(1))
             .await
             .expect("driver should remove dead session promptly after kill");
+    });
+}
+
+// Use real PicoMux streams and a length-prefixed reply. No DNS lookup or
+// external socket is involved.
+async fn reply_to_open(stream: &mut picomux::Stream, accept: bool) {
+    use geph5_misc_rpc::tunnel_command::RichTunnelResponse;
+    let response = if accept {
+        RichTunnelResponse::Success {
+            resolved_addr: "192.0.2.10:53".parse().unwrap(),
+            open_ms: None,
+        }
+    } else {
+        RichTunnelResponse::Fail("test denial".into())
+    };
+    geph5_misc_rpc::write_prepend_length(&serde_json::to_vec(&response).unwrap(), stream)
+        .await
+        .unwrap();
+}
+
+#[test]
+fn dns_stall_is_bounded_and_uses_only_a_measured_same_exit() {
+    geph5_rt::block_on(async {
+        let ctx = test_ctx();
+        let pool = ctx.get(POOL);
+        let now = Instant::now();
+        let (a, _pa) = dummy_session(&ctx, 1, [1; 32], now);
+        let (b, _pb) = dummy_session(&ctx, 2, [1; 32], now);
+        let (c, _pc) = dummy_session(&ctx, 3, [2; 32], now);
+        insert_active(&ctx, a.clone());
+        insert_active(&ctx, c.clone());
+        c.mux.record_rtt(Duration::from_millis(20));
+        // The peer may already have answered PicoMux's initial ping.
+        // Insert the same-exit peer only after checking the wrong key.
+        assert!(pool.dns_alternate(&a, now).is_none());
+        b.mux.record_rtt(Duration::from_millis(180));
+        insert_active(&ctx, b.clone());
+        assert_eq!(pool.dns_alternate(&a, now).unwrap().id, b.id);
+        assert!(pool.dns_alternate(&a, now).is_none());
+        assert!(pool.dns_alternate(&b, now).is_none());
+        for _ in 0..20 {
+            assert_eq!(pool.select(Some(c.id), false).unwrap().id, b.id);
+        }
+        assert_eq!(pool.opens_since_scale_up(), 0);
+        assert!(
+            pool.dns_alternate(&a, now + Duration::from_secs(4))
+                .is_some()
+        );
+        pool.remove_dead(b.id);
+        assert_eq!(pool.select(Some(c.id), false).unwrap().id, a.id);
+        pool.clear_active();
+    });
+}
+
+#[test]
+fn vpn_dns_slow_open_sends_payload_once_and_steers_new_streams() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    geph5_rt::block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let ctx = test_ctx();
+            let pool = ctx.get(POOL);
+            let now = Instant::now();
+            let (a, pa) = dummy_session(&ctx, 4, [9; 32], now);
+            let (b, pb) = dummy_session(&ctx, 3, [9; 32], now);
+            a.mux.record_rtt(Duration::from_millis(186));
+            b.mux.record_rtt(Duration::from_millis(158));
+            insert_active(&ctx, a.clone());
+            let client = async {
+                let mut pipe = if cfg!(windows) && crate::bound_dialer::binding_active() {
+                    super::open_vpn_dns(&ctx, "192.0.2.10:53".parse().unwrap()).await
+                } else {
+                    super::tunnel::open_tunneled(
+                        &ctx,
+                        &RichTunnelCommand {
+                            protocol: "udp".into(),
+                            host: "192.0.2.10:53".into(),
+                        },
+                        true,
+                    )
+                    .await
+                }
+                .unwrap();
+                assert_eq!(a.open_streams(), 0);
+                assert_eq!(b.open_streams(), 1);
+                assert_eq!(pool.opens_since_scale_up(), 1);
+                assert_eq!(a.pending_opens.load(Ordering::Relaxed), 0);
+                assert_eq!(b.pending_opens.load(Ordering::Relaxed), 0);
+                pipe.write_all(b"\x03\0abc").await.unwrap();
+                pipe.flush().await.unwrap();
+                pipe
+            };
+            let server = async {
+                let mut stuck = pa.accept().await.unwrap();
+                insert_active(&ctx, b.clone());
+                let mut spare = pb.accept().await.unwrap();
+                assert_eq!(pool.select(None, false).unwrap().id, b.id);
+                reply_to_open(&mut spare, true).await;
+                let mut payload = [0u8; 5];
+                spare.read_exact(&mut payload).await.unwrap();
+                assert_eq!(&payload, b"\x03\0abc");
+                assert!(!matches!(stuck.read(&mut payload).await, Ok(n) if n > 0));
+                assert!(a.mux.is_alive() && b.mux.is_alive());
+            };
+            let (pipe, ()) = tokio::join!(client, server);
+
+            drop(pipe);
+            assert_eq!(b.open_streams(), 0);
+            pool.clear_active();
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[test]
+fn vpn_dns_cancelled_open_cleans_up_both_attempts() {
+    geph5_rt::block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let ctx = test_ctx();
+            let pool = ctx.get(POOL);
+            let (a, pa) = dummy_session(&ctx, 1, [1; 32], Instant::now());
+            let (b, pb) = dummy_session(&ctx, 2, [1; 32], Instant::now());
+            a.mux.record_rtt(Duration::from_millis(180));
+            b.mux.record_rtt(Duration::from_millis(160));
+            insert_active(&ctx, a.clone());
+            let cmd = RichTunnelCommand {
+                protocol: "udp".into(),
+                host: "192.0.2.10:53".into(),
+            };
+            let request = Box::pin(super::tunnel::open_tunneled(&ctx, &cmd, true));
+            let server = async {
+                let _first = pa.accept().await.unwrap();
+                insert_active(&ctx, b.clone());
+                let _second = pb.accept().await.unwrap();
+                assert_eq!(a.pending_opens.load(Ordering::Relaxed), 1);
+                assert_eq!(b.pending_opens.load(Ordering::Relaxed), 1);
+            };
+            tokio::select! {
+                _ = request => panic!("neither OPEN was acknowledged"),
+                () = server => {}
+            }
+            for s in [a, b] {
+                assert_eq!(s.pending_opens.load(Ordering::Relaxed), 0);
+                assert_eq!(s.open_streams(), 0);
+                assert!(s.mux.is_alive());
+            }
+            pool.clear_active();
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[test]
+fn slow_tcp_open_never_starts_a_second_connection() {
+    geph5_rt::block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let ctx = test_ctx();
+            let (a, pa) = dummy_session(&ctx, 1, [3; 32], Instant::now());
+            let (b, pb) = dummy_session(&ctx, 2, [3; 32], Instant::now());
+            a.mux.record_rtt(Duration::from_millis(160));
+            b.mux.record_rtt(Duration::from_millis(160));
+            insert_active(&ctx, a);
+            let server = async {
+                let mut first = pa.accept().await.unwrap();
+                insert_active(&ctx, b);
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(700), pb.accept())
+                        .await
+                        .is_err()
+                );
+                reply_to_open(&mut first, true).await;
+                first
+            };
+            let (outcome, _first) =
+                tokio::join!(super::open_conn(&ctx, "tcp", "192.0.2.10:443"), server);
+            assert!(outcome.is_ok());
+            ctx.get(POOL).clear_active();
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[test]
+fn vpn_dns_failed_alternate_keeps_original_and_rejection_is_terminal() {
+    geph5_rt::block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for primary_rejected in [false, true] {
+                let ctx = test_ctx();
+                let pool = ctx.get(POOL);
+                let (a, pa) = dummy_session(&ctx, 1, [8; 32], Instant::now());
+                let (b, pb) = dummy_session(&ctx, 2, [8; 32], Instant::now());
+                insert_active(&ctx, a.clone());
+                a.mux.record_rtt(Duration::from_millis(160));
+                b.mux.record_rtt(Duration::from_millis(165));
+                let cmd = RichTunnelCommand {
+                    protocol: "udp".into(),
+                    host: "192.0.2.10:53".into(),
+                };
+                let server = async {
+                    let mut first = pa.accept().await.unwrap();
+                    insert_active(&ctx, b.clone());
+                    if !primary_rejected {
+                        let mut spare = pb.accept().await.unwrap();
+                        reply_to_open(&mut spare, false).await;
+                        while b.pending_opens.load(Ordering::Relaxed) > 0 {
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                    reply_to_open(&mut first, !primary_rejected).await;
+                    first
+                };
+                let (outcome, _first) =
+                    tokio::join!(super::tunnel::open_tunneled(&ctx, &cmd, true), server);
+                if primary_rejected {
+                    assert!(outcome.err().unwrap().to_string().contains("test denial"));
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(30), pb.accept())
+                            .await
+                            .is_err()
+                    );
+                } else {
+                    assert!(outcome.is_ok());
+                    assert_eq!(a.open_streams(), 1);
+                }
+                assert_eq!(b.open_streams(), 0);
+                assert_eq!(pool.opens_since_scale_up(), 1);
+                pool.clear_active();
+            }
+        })
+        .await
+        .unwrap();
+    });
+}
+
+// Real PicoMux sends a ping as soon as it starts. Let the first sample
+// settle before injecting a deterministic history into scheduling tests.
+async fn measured(s: &Session, millis: u64) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while s.mux.ping_stats().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    for _ in 0..32 {
+        s.mux.record_rtt(Duration::from_millis(millis));
+    }
+}
+
+#[test]
+fn vpn_bridge_balance_and_group_loss_recovery() {
+    geph5_rt::block_on(async {
+        let ctx = test_ctx();
+        let pool = ctx.get(POOL);
+        let now = Instant::now();
+        let (a, _pa) = dummy_session(&ctx, 1, [5; 32], now);
+        let (mut b, _pb) = dummy_session(&ctx, 2, [5; 32], now);
+        let (c, _pc) = dummy_session(&ctx, 3, [5; 32], now);
+        let second = Arc::get_mut(&mut b).unwrap();
+        second.bridge_addr = SocketAddr::new(a.bridge_addr.ip(), 8443);
+        second.connected_info.bridge = Some(second.bridge_addr);
+        measured(&a, 160).await;
+        measured(&b, 165).await;
+        measured(&c, 180).await;
+        let best =
+            || super::pool::best_measured_bridge([a.as_ref(), b.as_ref(), c.as_ref()].into_iter());
+        assert_eq!(best(), Some(c.bridge_addr));
+        measured(&c, 370).await;
+        assert_eq!(best(), Some(a.bridge_addr));
+        insert_active(&ctx, a.clone());
+        insert_active(&ctx, b.clone());
+        insert_active(&ctx, c.clone());
+        assert!(!pool.reserve_diversification(a.bridge_addr, now));
+        pool.remove_dead(c.id);
+        if cfg!(windows) && crate::bound_dialer::binding_active() {
+            assert!(!pool.reserve_diversification(a.bridge_addr, now + Duration::from_secs(10)));
+        }
+        let later = now + Duration::from_secs(40);
+        assert!(pool.reserve_diversification(a.bridge_addr, later));
+        assert!(!pool.reserve_diversification(b.bridge_addr, later + Duration::from_secs(5)));
+        assert!(pool.reserve_diversification(b.bridge_addr, later + Duration::from_secs(60)));
+        pool.clear_active();
+    });
+}
+
+#[test]
+fn vpn_rotation_preserves_last_distinct_ip() {
+    geph5_rt::block_on(async {
+        let ctx = test_ctx();
+        let pool = ctx.get(POOL);
+        let now = Instant::now();
+        let (a, _pa) = dummy_session(&ctx, 1, [7; 32], now);
+        let (b, _pb) = dummy_session(&ctx, 2, [7; 32], now);
+        let (mut replacement, _pc) = dummy_session(&ctx, 3, [7; 32], now);
+        let fresh = Arc::get_mut(&mut replacement).unwrap();
+        fresh.bridge_addr = a.bridge_addr;
+        fresh.connected_info.bridge = Some(a.bridge_addr);
+        measured(&a, 180).await;
+        measured(&b, 180).await;
+        a.open_streams.store(2, Ordering::Relaxed);
+        insert_active(&ctx, a);
+        insert_active(&ctx, b);
+        insert_active(&ctx, replacement);
+        let expected = if cfg!(windows) && crate::bound_dialer::binding_active() {
+            (1, 2)
+        } else {
+            (2, 0)
+        };
+        assert_eq!(pool.retire_for_rotation(3), Some(expected));
+        pool.clear_active();
     });
 }
