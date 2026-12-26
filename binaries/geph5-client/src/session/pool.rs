@@ -167,6 +167,7 @@ struct PoolInner {
     last_open_at: Option<Instant>,
     opens_since_scale_up: usize,
     scale_down_not_before: Instant,
+    diversify_not_before: Instant,
 }
 
 pub(super) struct SessionPool {
@@ -184,6 +185,7 @@ impl SessionPool {
                 last_open_at: None,
                 opens_since_scale_up: 0,
                 scale_down_not_before: Instant::now(),
+                diversify_not_before: Instant::now(),
             }),
             live_total: AtomicUsize::new(0),
             notify: async_event::Event::new(),
@@ -237,6 +239,13 @@ impl SessionPool {
         let mut inner = self.inner.lock();
         if let Some(pos) = inner.entries.iter().position(|e| e.session.id == session_id) {
             let entry = inner.entries.swap_remove(pos);
+            // Give a surviving route one normal scale-up interval before
+            // trying to restore a second IP after a correlated disconnect.
+            if balance_vpn_bridges() {
+                inner.diversify_not_before = inner
+                    .diversify_not_before
+                    .max(Instant::now() + Duration::from_secs(SCALE_UP_STAGGER_SECS.1));
+            }
             drop(inner);
             entry.driver.detach();
             self.notify.notify_all();
@@ -247,6 +256,27 @@ impl SessionPool {
         let removed = std::mem::take(&mut self.inner.lock().entries);
         drop(removed);
         self.notify.notify_all();
+    }
+
+    pub(crate) fn reserve_diversification(&self, current: SocketAddr, now: Instant) -> bool {
+        let mut inner = self.inner.lock();
+        let mut count = 0;
+        for e in &inner.entries {
+            if !e.session.mux.is_alive() {
+                continue;
+            }
+            if e.session.connected_info.bridge.map(|addr| addr.ip()) != Some(current.ip()) {
+                return false;
+            }
+            count += 1;
+        }
+        // Seek diversity on the second session. With multiple survivors,
+        // avoid probing a broken route on every expansion.
+        if count == 0 || (count > 1 && now < inner.diversify_not_before) {
+            return false;
+        }
+        inner.diversify_not_before = now + Duration::from_secs(2 * SCALE_UP_STAGGER_SECS.1);
+        true
     }
 
     fn retire_index(&self, inner: &mut PoolInner, idx: usize) -> (ActiveEntry, u64, usize) {
@@ -390,7 +420,25 @@ impl SessionPool {
                 .last_open_at
                 .is_some_and(|t| now.saturating_duration_since(t) < ACTIVE_DEMAND_WINDOW))
             || streams > active;
-        has_demand.then(|| newest.map(|s| s.bridge_addr))
+        if !has_demand {
+            return None;
+        }
+        // Use the first session as a reference to find another bridge. After
+        // that, avoid cloning the last (possibly slower) bridge at every step.
+        // The dialer still checks current route membership and early deaths.
+        if active >= 2
+            && balance_vpn_bridges()
+            && let Some(best) = best_measured_bridge(
+                inner
+                    .entries
+                    .iter()
+                    .filter(|e| !e.dns_stalled(now))
+                    .map(|e| e.session.as_ref()),
+            )
+        {
+            return Some(Some(best));
+        }
+        Some(newest.map(|s| s.bridge_addr))
     }
 
     pub(super) fn time_until_scale_down_eligible(&self, idle_threshold: Duration) -> Duration {
@@ -409,7 +457,7 @@ impl SessionPool {
     /// latency outlier (>1.5x median), else fewest live streams (oldest tie-break).
     pub(super) fn retire_for_rotation(&self, exclude_id: u64) -> Option<(u64, usize)> {
         let mut inner = self.inner.lock();
-        let candidates: Vec<usize> = inner
+        let mut candidates: Vec<usize> = inner
             .entries
             .iter()
             .enumerate()
@@ -418,6 +466,28 @@ impl SessionPool {
             .collect();
         if candidates.is_empty() {
             return None;
+        }
+        if balance_vpn_bridges() {
+            // Count the replacement as well. Do not rotate out the only
+            // remaining session on a second IP to keep a redundant one.
+            let mut counts = HashMap::new();
+            for e in &inner.entries {
+                if e.session.mux.is_alive()
+                    && let Some(addr) = e.session.connected_info.bridge
+                {
+                    *counts.entry(addr.ip()).or_insert(0usize) += 1;
+                }
+            }
+            let redundant = |i: &usize| {
+                inner.entries[*i]
+                    .session
+                    .connected_info
+                    .bridge
+                    .is_some_and(|addr| counts.get(&addr.ip()).copied().unwrap_or(0) > 1)
+            };
+            if counts.len() > 1 && candidates.iter().any(redundant) {
+                candidates.retain(redundant);
+            }
         }
         let mut scores: Vec<f64> = candidates
             .iter()
@@ -534,6 +604,34 @@ fn median_f64(values: &mut [f64]) -> Option<f64> {
     } else {
         (values[mid - 1] + values[mid]) * 0.5
     })
+}
+
+fn balance_vpn_bridges() -> bool {
+    cfg!(windows) && crate::bound_dialer::binding_active()
+}
+
+pub(super) fn best_measured_bridge<'a>(
+    sessions: impl Iterator<Item = &'a Session>,
+) -> Option<SocketAddr> {
+    // A bridge IP can fail as a group. Discount duplicate paths during
+    // expansion, but keep latency and queue depth dominant for actual opens.
+    let mut counts = HashMap::new();
+    let candidates: Vec<_> = sessions
+        .filter(|s| s.mux.is_alive() && s.connected_info.bridge.is_some())
+        .inspect(|s| *counts.entry(s.bridge_addr.ip()).or_insert(0usize) += 1)
+        .collect();
+    candidates
+        .into_iter()
+        .filter_map(|s| {
+            let quality = s.quality_score_ms()?;
+            Some((
+                session_weight(quality, s.pending_opens.load(Ordering::Relaxed) as f64)
+                    / counts[&s.bridge_addr.ip()] as f64,
+                s.bridge_addr,
+            ))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, addr)| addr)
 }
 
 pub(super) fn session_weight(base_ms: f64, pending_opens: f64) -> f64 {

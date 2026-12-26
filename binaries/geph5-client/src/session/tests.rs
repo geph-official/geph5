@@ -502,3 +502,82 @@ fn vpn_dns_failed_alternate_keeps_original_and_rejection_is_terminal() {
         .unwrap();
     });
 }
+
+// Real PicoMux sends a ping as soon as it starts. Let the first sample
+// settle before injecting a deterministic history into scheduling tests.
+async fn measured(s: &Session, millis: u64) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while s.mux.ping_stats().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    for _ in 0..32 {
+        s.mux.record_rtt(Duration::from_millis(millis));
+    }
+}
+
+#[test]
+fn vpn_bridge_balance_and_group_loss_recovery() {
+    geph5_rt::block_on(async {
+        let ctx = test_ctx();
+        let pool = ctx.get(POOL);
+        let now = Instant::now();
+        let (a, _pa) = dummy_session(&ctx, 1, [5; 32], now);
+        let (mut b, _pb) = dummy_session(&ctx, 2, [5; 32], now);
+        let (c, _pc) = dummy_session(&ctx, 3, [5; 32], now);
+        let second = Arc::get_mut(&mut b).unwrap();
+        second.bridge_addr = SocketAddr::new(a.bridge_addr.ip(), 8443);
+        second.connected_info.bridge = Some(second.bridge_addr);
+        measured(&a, 160).await;
+        measured(&b, 165).await;
+        measured(&c, 180).await;
+        let best =
+            || super::pool::best_measured_bridge([a.as_ref(), b.as_ref(), c.as_ref()].into_iter());
+        assert_eq!(best(), Some(c.bridge_addr));
+        measured(&c, 370).await;
+        assert_eq!(best(), Some(a.bridge_addr));
+        insert_active(&ctx, a.clone());
+        insert_active(&ctx, b.clone());
+        insert_active(&ctx, c.clone());
+        assert!(!pool.reserve_diversification(a.bridge_addr, now));
+        pool.remove_dead(c.id);
+        if cfg!(windows) && crate::bound_dialer::binding_active() {
+            assert!(!pool.reserve_diversification(a.bridge_addr, now + Duration::from_secs(10)));
+        }
+        let later = now + Duration::from_secs(40);
+        assert!(pool.reserve_diversification(a.bridge_addr, later));
+        assert!(!pool.reserve_diversification(b.bridge_addr, later + Duration::from_secs(5)));
+        assert!(pool.reserve_diversification(b.bridge_addr, later + Duration::from_secs(60)));
+        pool.clear_active();
+    });
+}
+
+#[test]
+fn vpn_rotation_preserves_last_distinct_ip() {
+    geph5_rt::block_on(async {
+        let ctx = test_ctx();
+        let pool = ctx.get(POOL);
+        let now = Instant::now();
+        let (a, _pa) = dummy_session(&ctx, 1, [7; 32], now);
+        let (b, _pb) = dummy_session(&ctx, 2, [7; 32], now);
+        let (mut replacement, _pc) = dummy_session(&ctx, 3, [7; 32], now);
+        let fresh = Arc::get_mut(&mut replacement).unwrap();
+        fresh.bridge_addr = a.bridge_addr;
+        fresh.connected_info.bridge = Some(a.bridge_addr);
+        measured(&a, 180).await;
+        measured(&b, 180).await;
+        a.open_streams.store(2, Ordering::Relaxed);
+        insert_active(&ctx, a);
+        insert_active(&ctx, b);
+        insert_active(&ctx, replacement);
+        let expected = if cfg!(windows) && crate::bound_dialer::binding_active() {
+            (1, 2)
+        } else {
+            (2, 0)
+        };
+        assert_eq!(pool.retire_for_rotation(3), Some(expected));
+        pool.clear_active();
+    });
+}
