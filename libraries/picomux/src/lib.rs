@@ -103,9 +103,10 @@ pub struct PicoMux {
     liveness: LivenessConfig,
 
     ping_stats: Arc<Mutex<Option<PingStats>>>,
+    first_pong: Shared<oneshot::Receiver<()>>,
 
     debloat: Arc<AtomicBool>,
-    killed: Arc<AtomicBool>,
+    dead: Arc<AtomicBool>,
     kill_tx: Mutex<Option<oneshot::Sender<std::io::Error>>>,
 }
 
@@ -121,8 +122,10 @@ impl PicoMux {
         let liveness = LivenessConfig::default();
         send_liveness.try_send(liveness).unwrap();
         let ping_stats = Arc::new(Mutex::new(None));
+        let (pong_tx, first_pong) = oneshot::channel();
         let debloat: Arc<AtomicBool> = Arc::new(Default::default());
-        let killed = Arc::new(AtomicBool::new(false));
+        let dead = Arc::new(AtomicBool::new(false));
+        let task_dead = dead.clone();
         let (kill_tx, kill_rx) = oneshot::channel();
         let task = spawn(
             picomux_inner(
@@ -132,10 +135,16 @@ impl PicoMux {
                 recv_open_req,
                 recv_liveness,
                 ping_stats.clone(),
+                pong_tx,
                 debloat.clone(),
                 kill_rx,
             )
-            .map(Arc::new),
+            .map(move |result| {
+                // A draining mux may have no task polling the shared join
+                // handle. Publish EOF and I/O failures from the driver itself.
+                task_dead.store(true, Ordering::Release);
+                Arc::new(result)
+            }),
         )
         .shared();
         Self {
@@ -147,21 +156,22 @@ impl PicoMux {
             liveness,
 
             ping_stats,
+            first_pong: first_pong.shared(),
             debloat,
-            killed,
+            dead,
             kill_tx: Mutex::new(Some(kill_tx)),
         }
     }
 
     /// Returns whether the mux is alive.
     pub fn is_alive(&self) -> bool {
-        !self.killed.load(Ordering::Acquire) && self.task.peek().is_none()
+        !self.dead.load(Ordering::Acquire) && self.task.peek().is_none()
     }
 
     /// Forcibly terminates the mux with the given error, tearing down all
     /// streams and waking any `wait_until_dead` / `open` / `accept` callers.
     pub fn kill(&self, err: std::io::Error) {
-        self.killed.store(true, Ordering::Release);
+        self.dead.store(true, Ordering::Release);
         if let Some(tx) = self.kill_tx.lock().take() {
             let _ = tx.send(err);
         }
@@ -180,6 +190,17 @@ impl PicoMux {
     /// Waits for the whole mux to die of some error.
     pub async fn wait_until_dead(&self) -> anyhow::Result<()> {
         self.wait_error().await?
+    }
+
+    /// Wait for the peer's first liveness reply. Opening a stream only queues
+    /// the SYN locally, and passive RTT samples are not proof of a PONG.
+    /// Shares the original ping even if a caller times out or arrives late.
+    pub async fn wait_for_first_pong(&self) -> std::io::Result<()> {
+        if self.first_pong.clone().await.is_ok() && self.is_alive() {
+            Ok(())
+        } else {
+            self.wait_error().await
+        }
     }
 
     /// Sets the liveness maintenance configuration for this session.
@@ -258,6 +279,7 @@ async fn picomux_inner(
     mut recv_open_req: Receiver<(Bytes, oneshot::Sender<Stream>)>,
     recv_liveness: async_channel::Receiver<LivenessConfig>,
     ping_stats: Arc<Mutex<Option<PingStats>>>,
+    pong_tx: oneshot::Sender<()>,
     debloat: Arc<AtomicBool>,
     kill_rx: oneshot::Receiver<std::io::Error>,
 ) -> Result<Infallible, std::io::Error> {
@@ -426,6 +448,7 @@ async fn picomux_inner(
     // process pings
     let ping_loop = async {
         let mut lc: Option<LivenessConfig> = None;
+        let mut first = Some(pong_tx);
         loop {
             let tick = async {
                 if let Some(lc) = lc {
@@ -454,15 +477,19 @@ async fn picomux_inner(
                     body: ping_body.into(),
                 });
                 let start = Instant::now();
-                if recv_pong.recv().timeout(info.timeout).await.is_none() {
+                let Some(reply) = recv_pong.recv().timeout(info.timeout).await else {
                     return Err(std::io::Error::new(
                         ErrorKind::TimedOut,
                         "ping-pong timed out",
                     ));
-                }
+                };
+                reply.map_err(std::io::Error::other)?;
                 let elapsed = start.elapsed();
                 tracing::debug!(latency = debug(elapsed), "PONG received");
                 PingStats::record(&mut ping_stats.lock(), elapsed);
+                if let Some(tx) = first.take() {
+                    let _ = tx.send(());
+                }
             } else {
                 return futures_util::future::pending().await;
             }
@@ -716,6 +743,58 @@ mod tests {
             };
             (a_proc, b_proc).race().await
         })
+    }
+
+    #[test]
+    fn local_open_and_passive_rtt_cannot_confirm_a_silent_peer() {
+        block_on(async {
+            let (reader, peer) = tokio::io::duplex(64);
+            let mux = PicoMux::new(reader, tokio::io::sink());
+            drop(mux.open(b"metadata").await.unwrap());
+            mux.record_rtt(Duration::from_millis(10));
+            assert!(mux.wait_for_first_pong().now_or_never().is_none());
+            drop(peer);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(2), mux.wait_for_first_pong())
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+        });
+    }
+
+    #[test]
+    fn first_pong_is_latched_but_death_takes_precedence() {
+        block_on(async {
+            let (mux, _peer) = setup_picomux_pair().await;
+            tokio::time::timeout(Duration::from_secs(2), mux.wait_for_first_pong())
+                .await
+                .unwrap()
+                .unwrap();
+            mux.wait_for_first_pong().now_or_never().unwrap().unwrap();
+            mux.kill(std::io::Error::other("test shutdown"));
+            assert!(mux.wait_for_first_pong().await.is_err());
+        });
+    }
+
+    #[test]
+    fn natural_eof_marks_mux_dead_without_an_active_waiter() {
+        block_on(async {
+            let (reader, peer) = tokio::io::duplex(64);
+            let mux = PicoMux::new(reader, tokio::io::sink());
+            assert!(mux.is_alive());
+            drop(peer);
+            // Retirement cancels the active driver. No wait_until_dead(),
+            // open() or accept() is polling the shared task any more.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while mux.is_alive() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("natural EOF must be visible without a waiter");
+            assert!(mux.wait_until_dead().await.is_err());
+        });
     }
 
     #[test]
