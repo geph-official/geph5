@@ -66,7 +66,7 @@ pub(super) async fn establish_session(
     preferred_addr: Option<SocketAddr>,
     timeout_time: Duration,
 ) -> anyhow::Result<HandshakenSession> {
-    let (authed_pipe, pubkey, exit, addr, connected_at, dial_ms, auth_ms, level) = async {
+    let (mux, protocol, pubkey, exit, addr, connected_at, dial_ms, auth_ms, level) = async {
         // Ensure we have valid connect credentials before fetching/dialing a
         // route so we don't spam connections while auth is minting a token.
         let (level, credentials) = session_credentials(ctx).await?;
@@ -91,8 +91,24 @@ pub(super) async fn establish_session(
             })
             .context("could not client auth")?;
         let auth_ms = auth_start.elapsed().as_millis();
+        let protocol = authed_pipe.protocol().to_string();
+        let mux = start_mux(authed_pipe);
+        let cfg = ctx.init();
+        let require_pong = cfg!(windows)
+            && crate::bound_dialer::binding_active()
+            && !cfg.allow_direct
+            && cfg.diagnostic_route.is_none()
+            && !matches!(
+                cfg.exit_constraint,
+                geph5_broker_protocol::ExitConstraint::Direct(_)
+            );
+        register_mux(&mux, &serde_json::to_vec(&cfg.sess_metadata)?, require_pong)
+            .await
+            .inspect_err(|_| ctx.get(EARLY_DEATHS).record(addr, connected_at.elapsed()))?;
+
         anyhow::Ok((
-            authed_pipe,
+            mux,
+            protocol,
             pubkey,
             exit,
             addr,
@@ -107,14 +123,10 @@ pub(super) async fn establish_session(
     .context("overall dial/mux/auth timeout")??;
 
     let connected_info = ConnectedInfo {
-        protocol: authed_pipe.protocol().to_string(),
+        protocol,
         exit: exit.clone(),
         bridge: bridge_addr_for_session(Some(addr), &exit),
     };
-    let mux = start_mux(authed_pipe);
-    mux.open(&serde_json::to_vec(&ctx.init().sess_metadata)?)
-        .await
-        .inspect_err(|_| ctx.get(EARLY_DEATHS).record(addr, connected_at.elapsed()))?;
 
     let pool = ctx.get(POOL);
     let accounting = pool.accountant_for(pubkey.to_bytes());
@@ -140,6 +152,16 @@ pub(super) async fn establish_session(
         auth_ms,
         level,
     })
+}
+
+async fn register_mux(mux: &PicoMux, metadata: &[u8], require_pong: bool) -> std::io::Result<()> {
+    // OPEN completes locally. Wait for the existing liveness exchange before
+    // publishing a bound VPN bridge or replacing an active session with it.
+    mux.open(metadata).await?;
+    if require_pong {
+        mux.wait_for_first_pong().await?;
+    }
+    Ok(())
 }
 
 fn start_mux(authed_pipe: impl Pipe) -> PicoMux {
@@ -227,5 +249,49 @@ async fn client_auth(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn vpn_registration_waits_for_the_peer_after_local_open() {
+        let (client, server) = tokio::io::duplex(4096);
+        let (read, write) = tokio::io::split(client);
+        let mux = PicoMux::new(read, write);
+        let mut ready = std::pin::pin!(register_mux(&mux, b"{}", true));
+
+        // The peer has not read anything, but a local SYN fits in the buffer.
+        assert!(
+            timeout(Duration::from_millis(100), &mut ready)
+                .await
+                .is_err(),
+            "local metadata enqueue must not activate a VPN bridge"
+        );
+        let (read, write) = tokio::io::split(server);
+        let peer = PicoMux::new(read, write);
+        timeout(Duration::from_secs(2), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        let stream = timeout(Duration::from_secs(2), peer.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stream.metadata(), b"{}");
+    }
+
+    #[tokio::test]
+    async fn ordinary_registration_still_only_queues_metadata() {
+        let (client, _silent_peer) = tokio::io::duplex(4096);
+        let (read, write) = tokio::io::split(client);
+        let mux = PicoMux::new(read, write);
+        timeout(Duration::from_secs(2), register_mux(&mux, b"{}", false))
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
